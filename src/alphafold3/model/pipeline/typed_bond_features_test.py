@@ -1,0 +1,233 @@
+"""Typed declared chemistry reaches model-consumed bond features without coercion."""
+import numpy as np
+import pytest
+from alphafold3.common import folding_input as fi
+from alphafold3.constants import decoded_ccd
+from alphafold3.data.featurisation import featurise_input
+from alphafold3.model import feat_batch, model_config, model_registry
+from alphafold3.model.components import utils
+from alphafold3.model.network import evoformer
+from alphafold3.model.pipeline import model_features
+
+
+def _features(inp, model):
+  spec = model_registry.get(model)
+  prepared = model_features.prepare_input(inp, spec)
+  ccd = decoded_ccd.get_ccd(user_ccd=prepared.user_ccd)
+  def raw():
+    return featurise_input(prepared, ccd, buckets=(64,), **model_registry.featurise_kwargs(spec))
+  np.random.seed(7)
+  batch = model_features.apply(raw()[0], spec, fold_input=prepared,
+      refeaturise=raw, has_msa=False, seed=7)
+  layout = batch['token_atoms_layout'].item()
+  tokens = {(str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])): int(t)
+            for t, s in zip(*np.nonzero(batch['ref_mask']))}
+  typed = feat_batch.Batch.from_data_dict(utils.remove_invalidly_typed_feats(batch))
+  if model == 'chai1':
+    matrix = batch['declared_bonds']
+  elif model == 'bioemu2':
+    mapping = np.asarray(batch['bioemu2/af3_token'])
+    tokens = {key: int(mapping[t]) for key, t in tokens.items()}
+    matrix = np.asarray(batch['bioemu2/token_bonds'])[..., 0]
+  else:
+    family = spec.family
+    matrix = np.asarray(evoformer.token_bond_matrix(typed,
+        symmetrize=family in (*model_config.OPENFOLD3_LINEAGE,
+                             *model_config.SYMMETRIC_TOKEN_BONDS,
+                             *model_config.SYMMETRIC_UNLINKED_TOKEN_BONDS),
+        link_atomised_residues=family in model_config.SYMMETRIC_TOKEN_BONDS))
+  return batch, typed, tokens, matrix
+
+
+@pytest.mark.parametrize('model', ['protenix1', 'protenix2', 'mol1', 'opendde',
+    'opendde_v2', 'boltz2', 'chai1', 'bioemu2'])
+@pytest.mark.parametrize('modified', [False, True])
+@pytest.mark.parametrize('metadata', ['default', 'covale', 'metalc'])
+@pytest.mark.parametrize('topology,reverse', [(False, False), (True, True)])
+def test_coordination_is_not_a_covalent_feature(model, modified, metadata, topology, reverse):
+  control = (('A', 4, 'SG'), ('L', 1, 'C2'))
+  target = (('A', 2, 'O1P') if modified else ('A', 1, 'SG'), ('Z', 1, 'ZN'))
+  pairs, types = (control, target), ('covale', metadata)
+  orders = ('sing', '?')
+  if reverse:
+    pairs = tuple(pair[::-1] for pair in pairs[::-1])
+    types, orders = types[::-1], orders[::-1]
+  inp = fi.Input(name='typed_bonds', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='CSAC', ptms=(('SEP', 2),) if modified else (),
+                      unpaired_msa='', paired_msa='', templates=()),
+      fi.Ligand(id='Z', ccd_ids=('ZN',)),
+      fi.Ligand(id='L', ccd_ids=('EDO',))), bonded_atom_pairs=pairs,
+      bonded_atom_types=None if metadata == 'default' else types,
+      bonded_atom_orders=orders, bonds_are_topology=topology)
+  original = inp.to_json()
+  _, _, tokens, matrix = _features(inp, model)
+  a, b = (tokens[atom] for atom in target)
+  assert bool(matrix[a, b] or matrix[b, a]) == (metadata != 'metalc')
+  a, b = (tokens[atom] for atom in control)
+  assert matrix[a, b] or matrix[b, a]
+  assert inp.to_json() == original
+
+
+@pytest.mark.parametrize('model', ['openfold3', 'openbind0', 'rosettafold3'])
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_bond_dependent_atomization_uses_the_vendor_projection(model, kind, reverse):
+  # A nonmetal endpoint ensures OF3's metal-element filter cannot hide a
+  # missing bond-type filter. RF3's supplied-AtomArray path keeps adjacency.
+  pair = (('A', 1, 'SG'), ('L', 1, 'C2'))
+  if reverse:
+    pair = pair[::-1]
+  inp = fi.Input(name='atomization_projection', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='CA', ptms=(),
+                      unpaired_msa='', paired_msa='', templates=()),
+      fi.Ligand(id='L', ccd_ids=('EDO',))), bonded_atom_pairs=(pair,),
+      bonded_atom_types=(kind,), bonds_are_topology=True)
+  batch, _, tokens, matrix = _features(inp, model)
+  residue_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == 1}
+  retained = kind == 'covale' or model == 'rosettafold3'
+  assert (len(residue_tokens) > 1) == retained
+  left, right = (tokens[e] for e in pair)
+  assert bool(matrix[left, right] or matrix[right, left]) == retained
+  if model == 'rosettafold3':
+    assert batch['asym_id'][tokens['A', 1, 'SG']] == batch['asym_id'][tokens['L', 1, 'C2']]
+    assert batch['asym_id'][tokens['A', 2, 'CA']] != batch['asym_id'][tokens['L', 1, 'C2']]
+
+
+@pytest.mark.parametrize('model', ['protenix2', 'mol1', 'opendde', 'opendde_v2'])
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+def test_free_residue_policy_ignores_coordination(model, kind):
+  inp = fi.Input(name='free_residue_projection', rng_seeds=(7,), chains=(
+      fi.Ligand(id='L', ccd_ids=('GLU',)), fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=((('L', 1, 'OE1'), ('Z', 1, 'ZN')),),
+      bonded_atom_types=(kind,), bonds_are_topology=True)
+  batch, _, tokens, matrix = _features(inp, model)
+  residue_tokens = {t for (c, _, _), t in tokens.items() if c == 'L'}
+  assert (len(residue_tokens) == 1) == (kind == 'metalc')
+  left, right = tokens['L', 1, 'OE1'], tokens['Z', 1, 'ZN']
+  assert bool(matrix[left, right] or matrix[right, left]) == (kind == 'covale')
+
+
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+def test_leaving_atom_warning_uses_only_covalent_bonds(kind, monkeypatch):
+  from absl import logging
+  inp = fi.Input(name='leaving_warning_projection', rng_seeds=(7,), chains=(
+      fi.Ligand(id='L', ccd_ids=('NAG',)), fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=((('L', 1, 'C1'), ('Z', 1, 'ZN')),), bonded_atom_types=(kind,))
+  # Explicitly retain O1 so both bond types exercise the warning's covalent
+  # projection, independently of featuriser global state and glycan filtering.
+  ccd = decoded_ccd.get_ccd()
+  batch = featurise_input(inp, ccd, buckets=(64,), drop_ligand_leaving_atoms=False)[0]
+  layout = batch['token_atoms_layout'].item()
+  assert np.any((layout.atom_name == 'O1') & (layout.chain_id == 'L') & batch['ref_mask'])
+  warnings = []
+  monkeypatch.setattr(logging, 'warning', lambda *args, **kwargs: warnings.append(args))
+  model_features._check_ccd_leaving(batch, inp)
+  assert bool(warnings) == (kind == 'covale')
+
+
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+@pytest.mark.parametrize('polymer', [False, True])
+def test_rf3_retained_coordination_reaches_token_adjacency(kind, polymer):
+  chain = (fi.ProteinChain(id='L', sequence='CA', ptms=(),
+                          unpaired_msa='', paired_msa='', templates=()) if polymer
+           else fi.Ligand(id='L', ccd_ids=('EDO',)))
+  target = (('L', 1, 'SG' if polymer else 'O1'), ('Z', 1, 'ZN'))
+  inp = fi.Input(name='rf3_supplied_adjacency', rng_seeds=(7,),
+      chains=(chain, fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=(target,), bonded_atom_types=(kind,), bonds_are_topology=True)
+  _, _, tokens, matrix = _features(inp, 'rosettafold3')
+  left, right = (tokens[e] for e in target)
+  assert matrix[left, right] and matrix[right, left]
+
+
+@pytest.mark.parametrize('metadata', [None, ('covale',)])
+@pytest.mark.parametrize('polymer', [False, True])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_rf3_json_covalent_gathers_are_not_replayed(metadata, polymer, reverse, monkeypatch):
+  chain = (fi.ProteinChain(id='A', sequence='CA', ptms=(),
+                          unpaired_msa='', paired_msa='', templates=()) if polymer
+           else fi.Ligand(id='A', ccd_ids=('EDO',)))
+  pair = (('A', 1, 'SG' if polymer else 'O1'), ('L', 1, 'C2'))
+  if reverse:
+    pair = pair[::-1]
+  inp = fi.Input(name='rf3_json_covalent', rng_seeds=(7,),
+      chains=(chain, fi.Ligand(id='L', ccd_ids=('EDO',))),
+      bonded_atom_pairs=(pair,), bonded_atom_types=metadata)
+  original = model_features._declared_polymer_bonds
+  checked = []
+  def check_existing_gathers(batch, fold_input, rule):
+    before = {k: np.array(v, copy=True) for k, v in batch.items()
+              if k.startswith('tokens_to_') or k.endswith('_bond_order')}
+    result = original(batch, fold_input, rule)
+    for key, value in before.items():
+      np.testing.assert_array_equal(result[key], value, err_msg=key)
+    checked.append(True)
+    return result
+  monkeypatch.setattr(model_features, '_declared_polymer_bonds', check_existing_gathers)
+  _, _, tokens, matrix = _features(inp, 'rosettafold3')
+  left, right = (tokens[e] for e in pair)
+  assert matrix[left, right] and matrix[right, left]
+  assert checked
+
+
+@pytest.mark.parametrize('kind', ['polymer_ligand', 'modified_ligand', 'polymer_polymer'])
+@pytest.mark.parametrize('order,expected', [(None, 6), ('?', 6), ('sing', 6), ('doub', 6), ('trip', 6)])
+@pytest.mark.parametrize('topology,reverse', [(False, False), (True, True)])
+def test_boltz_uses_native_generic_external_bond_order(kind, order, expected, topology, reverse):
+  modified = kind == 'modified_ligand'
+  pair = ((('A', 2, 'O1P'), ('L', 1, 'C2')) if modified else
+          ((('A', 1, 'SG'), ('A', 4, 'SG')) if kind == 'polymer_polymer' else
+           (('A', 1, 'SG'), ('L', 1, 'C2'))))
+  if reverse:
+    pair = pair[::-1]
+  inp = fi.Input(name='ordered_bond', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='CSAC', ptms=(('SEP', 2),) if modified else (),
+                      unpaired_msa='', paired_msa='', templates=()),
+      fi.Ligand(id='L', ccd_ids=('EDO',))), bonded_atom_pairs=(pair,),
+      bonded_atom_orders=None if order is None else (order,), bonds_are_topology=topology)
+  batch, typed, tokens, _ = _features(inp, 'boltz2')
+  matrix = np.asarray(evoformer.token_bond_type_matrix(typed, symmetrize=True))
+  a, b = (tokens[atom] for atom in pair)
+  assert matrix[a, b] == matrix[b, a] == expected
+  assert 'polymer_ligand_bond_order' not in batch
+  assert inp.bonded_atom_orders == (None if order is None else (order,))
+
+
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+@pytest.mark.parametrize('topology', [False, True])
+def test_chai_only_covalent_links_mask_ligand_leaving_atoms(kind, topology):
+  inp = fi.Input(name='leaving_group', rng_seeds=(7,), chains=(
+      fi.Ligand(id='L', ccd_ids=('NAG',)), fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=((('L', 1, 'C1'), ('Z', 1, 'ZN')),),
+      bonded_atom_types=(kind,), bonds_are_topology=topology)
+  batch, _, _, _ = _features(inp, 'chai1')
+  layout = batch['token_atoms_layout'].item()
+  leaving = (layout.chain_id == 'L') & (layout.atom_name == 'O1')
+  assert leaving.sum() == 1
+  assert batch['ref_mask'][leaving].all()
+  assert bool(batch['pred_dense_atom_mask'][leaving].all()) == (kind == 'metalc')
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'intellifold2', 'helixfold3', 'openfold3'])
+@pytest.mark.parametrize('topology', [False, True])
+@pytest.mark.parametrize('ids', [(1, 2, 3), (2, 19, 20)])
+def test_mse_tokens_and_backbone_follow_authored_numbering(model, topology, ids):
+  pairs = ((('A', ids[0], 'C'), ('A', ids[1], 'N')),
+           (('A', ids[1], 'C'), ('A', ids[2], 'N')))
+  inp = fi.Input(name='mse_numbering', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='GMA', ptms=(('MSE', 2),),
+                      unpaired_msa='', paired_msa='', templates=()),),
+      bonded_atom_pairs=pairs, bonded_atom_orders=('sing', 'sing'),
+      bonds_are_topology=topology,
+      residue_numbering={'A': ids}, model_residue_numbering={'A': (1, 2, 3)})
+  original = inp.to_json()
+  _, _, tokens, matrix = _features(inp, model)
+  gly_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[0]}
+  mse_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[1]}
+  assert len(gly_tokens) == 1
+  assert (len(mse_tokens) > 1) == (topology or model == 'helixfold3')
+  if topology:
+    for left, right in pairs:
+      a, b = tokens[left], tokens[right]
+      assert bool(matrix[a, b] or matrix[b, a]) == (model != 'openfold3')
+  assert inp.to_json() == original
