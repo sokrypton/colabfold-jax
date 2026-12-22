@@ -844,20 +844,19 @@ _FEATURISE = {
     # embedder divides by the padded slot count -- so the term is live with no
     # template at all. See model_features._empty_template_gap and
     # model_config.TEMPLATE_MEAN_OVER_ALL_SLOTS.
-    # dedupe_self_msa: protenix's own featuriser emits a DEPTH-1 self MSA (its
-    # dump carries msa at (1, 76)); AF3 concatenates a paired and an unpaired
-    # MSA and so hands a chain with no alignments the query TWICE. The outer
-    # product mean over duplicates is unchanged, but the pair-weighted averaging
-    # and the row transition are depth-sensitive -- see
-    # model_features._dedupe_self_msa, which esmfold2 needed first.
-    # Both are env-overridable for A/B on a target, the way the esmfold2 dedupe
+    # dedupe_self_msa: OFF. Protenix v2.0.0's featuriser hands a chain with no
+    # alignment the query TWICE, as AF3 does -- msa (2, 76) for a monomer, (2, 77)
+    # with a free GLU, under the protenix-v2 AND the v1.0.0 checkpoint, and Mol-1
+    # (bfc01fa) the same. The depth-1 self MSA this used to remove was an older
+    # protenix's (its dump carried (1, 76)). The depth matters: the pair-weighted
+    # averaging and the row transition are depth-sensitive (_dedupe_self_msa).
+    # The template gap is env-overridable for A/B on a target, the way the esmfold2 dedupe
     # already is -- a convention that changes a fold by 9 A deserves a switch
     # that can be flipped without an edit.
     # native_nonprotein_msa: the same msa_featurizer as opendde's -- ligands UNK, nucleic all-gap rows filled with the query
     **{m: dict(padded_keys=True,
                empty_template_gap=not os.environ.get('AF3_NO_PX_TEMPLATE_GAP'),
                templates=TEMPLATE_POLICIES[m],
-               dedupe_self_msa=not os.environ.get('AF3_NO_PX_DEDUPE_MSA'),
                native_nonprotein_msa=not os.environ.get('AF3_NO_PX_NONPROTEIN_MSA'),
                dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
                # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
@@ -1064,8 +1063,8 @@ for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
 for _m in ('boltz2', 'intellifold2'):
   _FEATURISE.setdefault(_m, {})['entity_key'] = 'kind'
 # the protenix family's parser gives a free standard amino acid or nucleotide its polymer type and one token
-# (model_features._free_residues_as_polymers)
-for _m in ('protenix2', 'mol1', 'opendde', 'opendde_v2'):
+# (model_features._free_residues_as_polymers); protenix1 is the same v2.0.0 parser on the v1.0.0 checkpoint
+for _m in ('protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2'):
   _FEATURISE.setdefault(_m, {})['free_residue_one_token'] = True
 
 

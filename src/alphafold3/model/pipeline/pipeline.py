@@ -20,7 +20,7 @@
 """The main featurizer."""
 
 import bisect
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import datetime
 import itertools
 
@@ -287,6 +287,7 @@ class WholePdbPipeline:
       ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
       bond_leaving_atoms: dict[tuple[str, int], set[str]] | None = None,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
+      msa_pairing_chain_ids: Collection[str] | None = None,
       entity_aliases: Mapping[str, str] | None = None,
       bonds_are_topology: bool = False,
   ) -> feat_batch.Batch:
@@ -494,6 +495,7 @@ class WholePdbPipeline:
         max_paired_sequence_per_species=self._config.max_paired_sequence_per_species,
         resolve_msa_overlaps=self._config.resolve_msa_overlaps,
         query_sequence_by_chain_id=query_sequence_by_chain_id,
+        msa_pairing_chain_ids=msa_pairing_chain_ids,
     )
 
     # Create template features
@@ -714,6 +716,8 @@ class WholePdbPipeline:
         bond_leaving_atoms=bond_leaving_atoms,
         query_sequence_by_chain_id={c.id: c._sequence for c in fold_input.protein_chains}
             if fold_input.residue_type_aliases else None,
+        # a chain the model's own featuriser reads as a ligand does not decide pairing
+        msa_pairing_chain_ids=[c.id for c in fold_input.protein_chains if getattr(c, 'decides_msa_pairing', True)],
         entity_aliases=features.equivalent_residue_aliases(fold_input.residue_type_aliases, ccd),
         bonds_are_topology=fold_input.bonds_are_topology,
     )

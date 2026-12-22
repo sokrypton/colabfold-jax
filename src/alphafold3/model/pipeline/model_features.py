@@ -2329,6 +2329,13 @@ _FREE_AMINO_ACIDS = {'ALA': 'A', 'ARG': 'R', 'ASN': 'N', 'ASP': 'D', 'CYS': 'C',
                      'THR': 'T', 'TRP': 'W', 'TYR': 'Y', 'VAL': 'V'}
 
 
+class _FreeResidueChain(input_lib.ProteinChain):
+  """A ProteinChain the vendor's MSA featuriser still reads as a LIGAND: it does not decide whether the MSA is paired
+  (protenix make_msa_feature gives a `ligand` entity no MSA, so a monomer plus a free GLU stays unpaired: msa (2, 77)
+  in genuine Protenix v2.0.0 and Mol-1, where counting it as a second protein paired the query once)."""
+  decides_msa_pairing = False
+
+
 def _free_residues_as_polymers(fold_input):
   """The Protenix family's free standard residue: one token, as a residue of its kind.
 
@@ -2350,8 +2357,8 @@ def _free_residues_as_polymers(fold_input):
     if code is None or str(c.id) in bonded:
       chains.append(c)
     elif code in _FREE_AMINO_ACIDS:
-      chains.append(fi.ProteinChain(id=c.id, sequence=_FREE_AMINO_ACIDS[code], ptms=[], description=c.description,
-                                    unpaired_msa='', paired_msa='', templates=[]))
+      chains.append(_FreeResidueChain(id=c.id, sequence=_FREE_AMINO_ACIDS[code], ptms=[], description=c.description,
+                                      unpaired_msa='', paired_msa='', templates=[]))
     elif code in ('A', 'G', 'C', 'U'):
       chains.append(fi.RnaChain(id=c.id, sequence=code, modifications=[], description=c.description, unpaired_msa=''))
     elif code in ('DA', 'DG', 'DC', 'DT'):
