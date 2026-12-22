@@ -508,11 +508,15 @@ class MSA:
       resolve_msa_overlaps: bool = True,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
       msa_pairing_chain_ids: Collection[str] | None = None,
+      pair_homomer_msa: bool = False,
   ) -> Self:
     """Compute the msa features.
 
     msa_pairing_chain_ids: the protein chains whose sequences decide whether
     the MSA is paired (all of them when None).
+    pair_homomer_msa: pair whenever there is more than one such chain, copies
+    of one sequence included (esm keys rows across every chain); AF3 pairs only
+    distinct sequences.
     """
     seen_entities = {}
 
@@ -523,9 +527,10 @@ class MSA:
     )
     prot = substruct.filter_to_entity_type(protein=True)
     query_sequences = substruct.chain_single_letter_sequence() | (query_sequence_by_chain_id or {})
-    num_unique_chains = len({query_sequences[c] for c in prot.chain_single_letter_sequence()
-                             if msa_pairing_chain_ids is None or c in msa_pairing_chain_ids})
-    need_msa_pairing = num_unique_chains > 1
+    pairing_chains = [c for c in prot.chain_single_letter_sequence()
+                      if msa_pairing_chain_ids is None or c in msa_pairing_chain_ids]
+    num_unique_chains = len({query_sequences[c] for c in pairing_chains})
+    need_msa_pairing = (len(pairing_chains) if pair_homomer_msa else num_unique_chains) > 1
 
     np_chains_list = []
     nonempty_chain_ids = set(all_tokens.chain_id)

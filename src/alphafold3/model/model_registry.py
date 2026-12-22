@@ -684,7 +684,11 @@ _FEATURISE = {
     # unpaired); native emits depth 1. See model_features._dedupe_self_msa for
     # the measurement -- it moves the trunk's MSA injection by 4.3%.
     # AF3_NO_ESM_DEDUPE_MSA=1 keeps AF3's two rows, for the A/B.
-    **{m: dict(atom_keys_subset_size=192, lm_pair=True,
+    # pair_homomer_msa: esm keys MSA rows across EVERY protein chain (paired_msa.construct_paired_msa), so copies of
+    # one sequence pair too: a homodimer with 10 paired + 11 unpaired hits is msa (22, L) stock, (12, L) unpaired
+    # atomize_mse: esm's tokeniser knows the 20 standard residues only, so a selenomethionine is atomised like any
+    # modified residue (MKT..., MSE at 1 and 20: 47 tokens stock, 33 with MSE on one token as AF3)
+    **{m: dict(atom_keys_subset_size=192, lm_pair=True, pair_homomer_msa=True, atomize_mse=True,
                # SMILES atoms named as esm's tokenize_ligand_smiles names them --
                # AddHs, CanonicalRankAtoms, SYMBOL + (rank + 1): boltz's rule
                # exactly (stock-ESMFold2 ligand_smiles: s_inputs corr 0.989)
@@ -713,7 +717,9 @@ _FEATURISE = {
                declared_polymer_bonds='esm',
                # esm prepare_input atomises a modified residue or nucleotide from its CCD minus the CCD leaving atoms
                # unless it ends the chain (FGA: OE2 off, OXT kept), and drops nothing from an unbonded glycan (O1 kept)
-               ccd_leaving_atoms=not os.environ.get('AF3_NO_ESM_LEAVING'),
+               # and a CCD ligand chain named in any declared bond loses every CCD leaving atom ('all_bonded'):
+               # CAC bonded at AS keeps AS C1 C2, as tokenize_ligand_ccd(has_covalent_bond=True)
+               ccd_leaving_atoms=not os.environ.get('AF3_NO_ESM_LEAVING') and 'all_bonded',
                drop_inner_terminal_atoms=not os.environ.get('AF3_NO_ESM_LEAVING') and 'leaving',
                # DIAGNOSTIC: AF3_ESM_PTM_ONE_TOKEN=1 keeps a modified residue
                # as ONE token holding all its atoms (boltz2's convention)
@@ -1614,7 +1620,8 @@ def featurise_kwargs(spec):
           knobs.get('keep_modified_nucleotide_op3', False)),
       # ESMFold2 passes raw unaugmented conformers (no random rotation / N(0,1)
       # translation), including for ions, ligands, and PTMs.
-      augment_ref_pos=not knobs.get('esmfold2_ref_pos', False))
+      augment_ref_pos=not knobs.get('esmfold2_ref_pos', False),
+      pair_homomer_msa=bool(knobs.get('pair_homomer_msa', False)))
 
 
 def get(name):
