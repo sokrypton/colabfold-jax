@@ -53,7 +53,6 @@ def featurise_input(
     ref_max_modified_date: datetime.date | None = None,
     conformer_max_iterations: int | None = None,
     resolve_msa_overlaps: bool = True,
-    pair_homomer_msa: bool = False,
     fix_standalone_glycans: bool = False,
     flatten_non_standard_residues: bool = True,
     drop_ligand_leaving_atoms: bool = True,
@@ -62,6 +61,7 @@ def featurise_input(
     augment_ref_pos: bool = True,
     verbose: bool = False,
     template_padding_restype: int = 0,
+    pair_homomer_msa: bool = False,
 ) -> Sequence[features.BatchDict]:
   """Featurise the folding input.
 
@@ -85,9 +85,6 @@ def featurise_input(
       paper. Set this to false if providing custom paired MSA using the unpaired
       MSA field to keep it exactly as is as deduplication against the paired MSA
       could break the manually crafted pairing between MSA sequences.
-    pair_homomer_msa: Pair the MSA whenever there is more than one protein
-      chain, copies of one sequence included (ESMFold2); AlphaFold 3 pairs only
-      when the protein chains are not all one sequence.
     fix_standalone_glycans: AlphaFold 3 model training and evaluation filtered
       out leaving atoms from glycan ligands even if they were not bonded to
       anything ("standalone" glycans). Setting this flag to True fixes this
@@ -103,6 +100,9 @@ def featurise_input(
     template_padding_restype: Restype for absent chains, slots and token padding.
       Chai uses GAP (21); AlphaFold 3 keeps its zero padding.
     verbose: Whether to print progress messages.
+    pair_homomer_msa: Pair the MSA whenever there is more than one protein
+      chain, copies of one sequence included (ESMFold2); AlphaFold 3 pairs only
+      when the protein chains are not all one sequence.
 
   Returns:
     A featurised batch for each rng_seed in the input.
@@ -116,7 +116,6 @@ def featurise_input(
           ref_max_modified_date=ref_max_modified_date,
           conformer_max_iterations=conformer_max_iterations,
           resolve_msa_overlaps=resolve_msa_overlaps,
-          pair_homomer_msa=pair_homomer_msa,
           fix_standalone_glycans=fix_standalone_glycans,
           flatten_non_standard_residues=flatten_non_standard_residues,
           drop_ligand_leaving_atoms=drop_ligand_leaving_atoms,
@@ -124,6 +123,7 @@ def featurise_input(
           keep_modified_nucleotide_op3=keep_modified_nucleotide_op3,
           augment_ref_pos=augment_ref_pos,
           template_padding_restype=template_padding_restype,
+          pair_homomer_msa=pair_homomer_msa,
       ),
   )
 

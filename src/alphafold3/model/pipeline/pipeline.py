@@ -233,8 +233,6 @@ class WholePdbPipeline:
         unpaired MSA field to keep it exactly as is as deduplication against
         the paired MSA could break the manually crafted pairing between MSA
         sequences.
-      pair_homomer_msa: Pair whenever there is more than one protein chain,
-        copies of one sequence included (ESMFold2).
       fix_standalone_glycans: AlphaFold 3 model training and evaluation filtered
         out leaving atoms from glycan ligands even if they were not bonded to
         anything ("standalone" glycans). Setting this flag to True fixes this
@@ -245,6 +243,8 @@ class WholePdbPipeline:
         flags at the declared bonds (atom_layout.make_flat_atom_layout);
         'polymer' only on polymer sides, 'all_bonded' also every leaving atom
         of a ligand chain named in a declared bond (esm).
+      pair_homomer_msa: Pair whenever there is more than one protein chain,
+        copies of one sequence included (ESMFold2).
     """
 
     max_atoms_per_token: int = 24
@@ -266,11 +266,11 @@ class WholePdbPipeline:
     deterministic_frames: bool = True
     conformer_max_iterations: int | None = None
     resolve_msa_overlaps: bool = True
-    pair_homomer_msa: bool = False
     fix_standalone_glycans: bool = False
-    ccd_leaving_atoms: bool = False
+    ccd_leaving_atoms: bool | str = False
     keep_modified_nucleotide_op3: bool = False
     augment_ref_pos: bool = True
+    pair_homomer_msa: bool = False
 
   def __init__(self, *, config: Config):
     """Initializes WholePdb data pipeline.
@@ -292,9 +292,9 @@ class WholePdbPipeline:
       ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
       bond_leaving_atoms: dict[tuple[str, int], set[str]] | None = None,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
-      msa_pairing_chain_ids: Collection[str] | None = None,
       entity_aliases: Mapping[str, str] | None = None,
       bonds_are_topology: bool = False,
+      msa_pairing_chain_ids: Collection[str] | None = None,
   ) -> feat_batch.Batch:
     """Computes features for a structure and associated MSAs/templates."""
     if random_seed is None:
