@@ -712,6 +712,49 @@ def _ligand_residue_restype(batch, fold_input):
   return batch
 
 
+def _free_standard_residue_bonds(batch, fold_input):
+  """RoseTTAFold3's bonds inside a free standard residue: a ligand GLU, TRP, A or DA keeps its CCD bonds.
+
+  atomworks atomises such a ligand and bonds its atoms as it bonds any other ligand's (token_bonds over the CCD bond
+  table: free GLU 9, A 25, DA 24, TRP 16, measured with rc-foundry 1.0.0 on atomworks 3.0.4 and 3.1.0), where AF3's
+  featuriser adds the intra-ligand graph for non-standard names only (features.py, `is_non_standard`), leaving such a
+  ligand's atoms unbonded. Each bond goes in once per direction, with its CCD order (_ccd_bond_orders)."""
+  from alphafold3.common import folding_input as fi
+  from alphafold3.constants import decoded_ccd
+  from alphafold3.constants import residue_names
+  from alphafold3.model import features as _feat
+  layout = batch.get('token_atoms_layout')
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  if layout is None:
+    return batch
+  standard = set(residue_names.PROTEIN_TYPES) | {'A', 'G', 'C', 'U', 'DA', 'DG', 'DC', 'DT'}
+  ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
+  amask = np.asarray(batch['ref_mask']).astype(bool)
+  asym = np.asarray(batch['asym_id']).reshape(-1)
+  asym_of = _chain_asym_ids(batch, fold_input)
+  by_order = {}
+  for chain in fold_input.chains:
+    if not isinstance(chain, fi.Ligand) or not chain.ccd_ids:
+      continue
+    grp = asym_of.get(str(chain.id))
+    if grp is None:
+      continue                  # the cleaning dropped this chain
+    atom_token = {}
+    for t in np.flatnonzero(asym == grp):
+      for s in np.flatnonzero(amask[t]):
+        atom_token[(int(layout.res_id[t, s]), str(layout.res_name[t, s]), str(layout.atom_name[t, s]))] = int(t)
+    for res_id, res_name in {(r, n) for r, n, _ in atom_token}:
+      if res_name not in standard:
+        continue
+      for (a, b), code in _feat._ccd_bond_orders(ccd, res_name).items():
+        ta, tb = atom_token.get((res_id, res_name, a)), atom_token.get((res_id, res_name, b))
+        if ta is not None and tb is not None and ta != tb:
+          by_order.setdefault(code, []).append((ta, tb))
+  for code, pairs in sorted(by_order.items()):
+    _add_token_bonds(batch, pairs, code)
+  return batch
+
+
 def _chain_sequence_indices(fold_input, chain, residue_ids):
   """Authored batch residue IDs -> zero-based query/MSA columns."""
   numbering = (getattr(fold_input, 'residue_numbering', None) or {}).get(chain.id)
@@ -1563,10 +1606,10 @@ def _unresolved_leaving_atoms(batch, fold_input):
 def _declared_bond_charge(batch, fold_input):
   """RF3's formal charges at a declared bond, as atomworks' link chemistry leaves them (rf3_link_chemistry).
 
-  atomworks 3.1.0 (the version rc-foundry 1.0.0's `atomworks>=3.0.1,<4` installs) builds each component from its CCD
+  atomworks 3.0.4 (what `pip install rc-foundry` 1.0.0 resolves, its pin `atomworks[ml]>=3.0.2,<3.1`) builds each component from its CCD
   entry with hydrogens, adds the declared bonds, and runs io/utils/link_chemistry.py resolve_link_chemistry: leaving
   groups go, lost bond orders come back on a terminal O/S/N, hydrogens are displaced, and a TABLE of transitions sets
-  the charges. Measured against stock RF3 (rc-foundry 1.0.0 + atomworks 3.1.0): an N-glycosylated Asn ND2 gives up a
+  the charges. Measured against stock RF3 (rc-foundry 1.0.0 + atomworks 3.0.4; 3.1.0 reads the same): an N-glycosylated Asn ND2 gives up a
   hydrogen and stays 0 (the earlier `bond degree - valence` rule read +1, atomworks 2.2.1's behaviour); a
   heavy-atom-only ligand carbon that loses a leaving O stays 0 (that rule read -2); a cacodylate bonded at AS gives
   O1's double bond to O2, which goes -1 -> 0; ATP's PG bonded to Lys NZ makes O1G -1. A metal coordination bond takes
@@ -2834,6 +2877,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
         channels=('aatype',) if mode == 'aatype' else ('aatype', 'profile', 'msa'), msa_nucleic_only=mode == 'esm')
   if knobs.get('ligand_residue_restype') and fold_input is not None:
     _ligand_residue_restype(batch, fold_input)
+  if knobs.get('free_residue_bonds') and fold_input is not None:
+    _free_standard_residue_bonds(batch, fold_input)
   if knobs.get('query_letter_msa'):
     from alphafold3.model.pipeline import chiral_features
     chiral_features.apply_query_letter_on_atomized(batch, fold_input)

@@ -1,4 +1,9 @@
-"""RoseTTAFold3's formal charges at a declared bond: atomworks 3.1.0's link chemistry, on CCD graphs.
+"""RoseTTAFold3's formal charges at a declared bond: atomworks 3.0.4's link chemistry, on CCD graphs.
+
+atomworks 3.0.4 is what `pip install rc-foundry` (1.0.0, `atomworks[ml]>=3.0.2,<3.1`) installs, so it is the stock
+reference. Its io/utils/link_chemistry.py differs from 3.1.0's only in polymer-bond inference (3.1.0's
+MULTIVALENT_VALENCES / _available_valence, an adjacency cache) and in _rebalance_terminal_heteroatoms' double-bond
+pre-filter, which selects the same atoms; none of that changes a charge set here (all cases measured under both).
 
 rf3 builds its input with atomworks (io/tools/inference.py components_to_atom_array): every component from its CCD
 entry WITH hydrogens, the declared bonds added as single covalent bonds, then
@@ -341,16 +346,11 @@ def _valence_ok(g, a, cache):
 
 
 def _rebalance_terminal(g, impacted, degree, removed, cache):
-  """link_chemistry._rebalance_terminal_heteroatoms."""
-  may_double = set()
-  for (x, y), (_, t) in g.bonds.items():
-    if t == DOUBLE and g.alive[x] and g.alive[y]:
-      may_double.update((x, y))
+  """link_chemistry._rebalance_terminal_heteroatoms (3.0.4: every impacted atom with a bad valence is looked at; 3.1.0
+  only those that may carry a double bond, which reaches the same products)."""
   for a in sorted(impacted):
-    if a not in may_double:
-      continue
     el = g.element[a]
-    if el not in ('P', 'S', 'O', 'N') or _valence_ok(g, a, cache):
+    if _valence_ok(g, a, cache) or el not in ('P', 'S', 'O', 'N'):
       continue
     nbrs = g.neighbours(a)
     if el in ('P', 'S'):
@@ -391,7 +391,6 @@ def _rebalance_terminal(g, impacted, degree, removed, cache):
       g.displace_hydrogens(s, 1, removed)
     g.set_bond(a, c, 1)
     g.set_bond(c, s, 2)
-    may_double.add(s)
     g.charge[s] = charge
     degree[a] -= 1
     degree[s] += 1 - int(has_h)

@@ -1,7 +1,8 @@
-"""RoseTTAFold3 featurisation against stock RF3 (rc-foundry 1.0.0 + atomworks 3.1.0).
+"""RoseTTAFold3 featurisation against stock RF3 (rc-foundry 1.0.0 + atomworks 3.0.4, what its pin installs).
 
 The cases are Kieran Didi's (colabfold-jax #56). Every expected value is what stock RF3's own featurisation gives for
-the same input, measured on CPU; where #56 expected something else, the test says so beside the assertion.
+the same input, measured on CPU; where #56 expected something else, the test says so beside the assertion. Every
+case reads the same under atomworks 3.1.0.
 """
 
 import numpy as np
@@ -410,3 +411,31 @@ def test_rf3_free_standard_residue_ligand_restype_and_element_names() -> None:
     for tok in np.flatnonzero(ch == cid):
       decoded = ''.join(chr(int(v) + 32) for v in chars[tok, 0] if int(v) > 0).strip()
       assert decoded.isalpha(), f'expected element symbol for chain {cid} tok {tok}, got {decoded!r}'
+
+
+def test_rf3_free_standard_residue_ligand_keeps_its_ccd_bonds() -> None:
+  # stock RF3 bonds an atomised free GLU / A / DA / TRP as any ligand: token_bonds 9 / 25 / 24 / 16, NAG 15 beside them
+  # (AF3's featuriser adds the intra-ligand graph for non-standard names only, which gave these four none).
+  inp = fi.Input(
+      name='rf3_free_std_bonds',
+      rng_seeds=(1,),
+      chains=(
+          fi.ProteinChain(id='A', sequence='ACDEF', ptms=(), unpaired_msa='', paired_msa='', templates=()),
+          fi.Ligand(id='B', ccd_ids=('GLU',)),
+          fi.Ligand(id='C', ccd_ids=('A',)),
+          fi.Ligand(id='D', ccd_ids=('DA',)),
+          fi.Ligand(id='E', ccd_ids=('TRP',)),
+          fi.Ligand(id='F', ccd_ids=('NAG',)),
+      ),
+  )
+  batch = _featurise_rf3(inp)
+  ch = batch['token_atoms_layout'].item().chain_id[:, 0].astype(str)
+  idx = np.asarray(batch['tokens_to_ligand_ligand_bonds:gather_idxs'])
+  ok = np.asarray(batch['tokens_to_ligand_ligand_bonds:gather_mask']).all(-1)
+  pairs = {frozenset((int(a), int(b))) for (a, b), m in zip(idx, ok) if m and a != b}
+  per_chain = {}
+  for p in pairs:
+    a, b = sorted(p)
+    assert ch[a] == ch[b]
+    per_chain[ch[a]] = per_chain.get(ch[a], 0) + 1
+  assert per_chain == {'B': 9, 'C': 25, 'D': 24, 'E': 16, 'F': 15}

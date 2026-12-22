@@ -996,6 +996,8 @@ _FEATURISE = {
                          # atomworks types every token by its residue name (encoding.py: restype = encode(res_name)),
                          # so a free GLU, TRP, A or DA ligand reads its own residue type, not UNK
                          ligand_residue_restype=True,
+                         # and bonds its atoms from the CCD, as any ligand's (model_features._free_standard_residue_bonds)
+                         free_residue_bonds=True,
                          # rf3_msa: rows, caps and dense stacking as atomworks builds them (model_features._rf3_msa)
                          rf3_msa=not os.environ.get('AF3_NO_RF3_MSA'),
                          # native gives a modified nucleotide's atomised tokens the protein UNK too (5CM: 20)
