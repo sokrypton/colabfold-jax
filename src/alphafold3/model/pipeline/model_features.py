@@ -2467,7 +2467,11 @@ class _FreeResidueChain(input_lib.ProteinChain):
   decides_msa_pairing = False
 
 
-def _free_residues_as_polymers(fold_input):
+class _FreeSelenomethionine(_FreeResidueChain):
+  """A free MSE read as MET (mse_to_met): one MET token whose atoms stay in MSE's CCD order (_free_mse_atom_order)."""
+
+
+def _free_residues_as_polymers(fold_input, mse_as_met=False):
   """The Protenix family's free standard residue: one token, as a residue of its kind.
 
   A ligand that is one standard amino acid or nucleotide (CCD GLU, TRP, A, DA, ...) gets its polymer type from its
@@ -2477,6 +2481,9 @@ def _free_residues_as_polymers(fold_input):
   atomises every ligand. Here such a chain becomes a one-residue protein, RNA or DNA chain with no alignment; its MSA
   column is put back to what the vendors give a ligand (_free_residue_msa). A free residue named in a declared bond
   stays a ligand, as colabfold-cpp b671ae4 keeps it (its bonds came apart on one token).
+  mse_as_met: a free MSE is a free MET too, the parser having renamed it (json_to_feature MSE -> MET, SE -> SD) before
+  it asks the CCD for the type: stock Protenix v2.0.0 gives it one MET token, is_protein, restype 12, atoms
+  [N CA C O OXT CB CG SD CE] (MSE's order, SD a sulphur).
   """
   global FREE_RESIDUE_CHAINS
   from alphafold3.common import folding_input as fi
@@ -2487,6 +2494,9 @@ def _free_residues_as_polymers(fold_input):
     code = c.ccd_ids[0] if isinstance(c, fi.Ligand) and c.ccd_ids and len(c.ccd_ids) == 1 else None
     if code is None or str(c.id) in bonded:
       chains.append(c)
+    elif code == 'MSE' and mse_as_met:
+      chains.append(_FreeSelenomethionine(id=c.id, sequence='M', ptms=[], description=c.description,
+                                          unpaired_msa='', paired_msa='', templates=[]))
     elif code in _FREE_AMINO_ACIDS:
       chains.append(_FreeResidueChain(id=c.id, sequence=_FREE_AMINO_ACIDS[code], ptms=[], description=c.description,
                                       unpaired_msa='', paired_msa='', templates=[]))
@@ -2504,6 +2514,52 @@ def _free_residues_as_polymers(fold_input):
     return fold_input
   import dataclasses
   return dataclasses.replace(fold_input, chains=tuple(chains))
+
+
+def _free_mse_atom_order(batch, fold_input):
+  """A free MSE read as MET keeps MSE's atom order: its token's slots are put in MSE's CCD heavy-atom order (SE named
+  SD), OXT moving from MET's last slot to after O. The per-slot features move with their atom; a gather naming an atom
+  (pseudo-beta, a bond) follows it; the query/key layouts follow the slots, which is what puts the atoms in that order.
+  """
+  from alphafold3.constants import decoded_ccd
+  chains = {str(c.id) for c in fold_input.chains if isinstance(c, _FreeSelenomethionine)}
+  layout = batch.get('token_atoms_layout')
+  if not chains or layout is None:
+    return batch
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  entry = decoded_ccd.get_ccd().get('MSE')
+  order = ['SD' if n == 'SE' else n for n, e in zip(entry['_chem_comp_atom.atom_id'], entry['_chem_comp_atom.type_symbol'])
+           if e not in ('H', 'D')]
+  num_tokens, num_slots = np.asarray(batch['ref_mask']).shape
+  for t in np.flatnonzero(np.isin(layout.chain_id[:, 0].astype(str), list(chains))):
+    names = [str(n) for n in layout.atom_name[t]]
+    live = [n for n in names if n]
+    want = [n for n in order if n in live]
+    if sorted(want) != sorted(live) or names[:len(live)] != live:
+      raise ValueError('free MSE token %d: atoms %s are not MSE\'s %s' % (t, live, order))
+    perm = np.arange(num_slots)
+    perm[:len(want)] = [names.index(n) for n in want]          # new slot i holds old slot perm[i]
+    for key, value in list(batch.items()):
+      shape = getattr(value, 'shape', ())
+      if key.startswith('template_') and len(shape) >= 3 and shape[1:3] == (num_tokens, num_slots):
+        v = np.array(value, copy=True); v[:, t] = v[:, t][:, perm]; batch[key] = v
+      elif len(shape) >= 2 and shape[:2] == (num_tokens, num_slots) and ':' not in key:
+        v = np.array(value, copy=True); v[t] = v[t][perm]; batch[key] = v
+    for field in ('atom_name', 'atom_element', 'res_name', 'res_id', 'chain_id', 'chain_type'):
+      arr = getattr(layout, field, None)
+      if arr is not None and getattr(arr, 'shape', ())[:2] == (num_tokens, num_slots):
+        arr[t] = arr[t][perm]
+    inverse = np.argsort(perm)
+    if 'residue_center_index' in batch:          # a slot index: the centre atom's new slot
+      rci = np.array(batch['residue_center_index'], copy=True); rci[t] = inverse[int(rci[t])]
+      batch['residue_center_index'] = rci
+    for key in [k for k in batch if k.startswith('token_atoms_to_') and k.endswith(':gather_idxs')
+                and not k.startswith('token_atoms_to_queries')]:
+      idx = np.array(batch[key], copy=True)
+      hit = ((idx // num_slots) == t) & np.asarray(batch[key.replace(':gather_idxs', ':gather_mask')], bool)
+      idx[hit] = t * num_slots + inverse[idx[hit] % num_slots]
+      batch[key] = idx
+  return batch
 
 
 def _free_residue_msa(batch, unk=20):
@@ -2611,7 +2667,7 @@ def prepare_input(fold_input, spec, *, ccd=None):
   global FREE_RESIDUE_CHAINS
   FREE_RESIDUE_CHAINS = frozenset()
   if knobs.get('free_residue_one_token'):
-    fold_input = _free_residues_as_polymers(fold_input)
+    fold_input = _free_residues_as_polymers(fold_input, mse_as_met=bool(knobs.get('mse_to_met')))
   if knobs.get('species_pair_raw_hits'):
     fold_input = _pair_raw_hits_by_species(fold_input)
   cap = knobs.get('of3_main_msa')
@@ -2986,6 +3042,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _native_nonprotein_msa(batch)
   if knobs.get('free_residue_one_token'):
     _free_residue_msa(batch)
+    if fold_input is not None:
+      _free_mse_atom_order(batch, fold_input)
   if knobs.get('complex_msa_profile'):
     _complex_msa_profile(batch)
   if knobs.get('esm_deletion_mean'):
