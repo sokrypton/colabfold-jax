@@ -1449,7 +1449,8 @@ def _rf3_msa(batch, fold_input):
     # atomworks' entity is the chain's residue NAMES, so a copy carrying a modified residue is an entity of its own
     # (and is joined to, i.e. pairs with, its unmodified copies), and a protein never shares an entity with an RNA
     # chain spelling the same letters
-    mods = tuple(getattr(c, 'ptms', None) or getattr(c, 'modifications', None) or ())
+    mods = tuple(sorted((str(code), int(pos)) for code, pos in
+                        (getattr(c, 'ptms', None) or getattr(c, 'modifications', None) or ())))
     key = (type(c).__name__, c.sequence, mods, getattr(c, 'paired_msa', None), c.unpaired_msa)
     if key not in entity_msa:
       # a paired row with no aligned residue is ColabFold's placeholder for an organism this chain lacks: atomworks
@@ -1671,7 +1672,17 @@ def _declared_bond_charge(batch, fold_input):
     if xa is None or xb is None:
       raise ValueError('rosettafold3: a declared bond names %s/%d/%s - %s/%d/%s, an atom its component does not have'
                        % (ca, ra, aa, cb, rb, ab))
-    links.append(((ia, xa), (ib, xb), {'doub': 2, 'trip': 3, 'quad': 4}.get(order, 1)))
+    # atomworks' struct_conn orders (bonds.py): sing..quad kept, '?' / '.' inferred from the CCD, anything else
+    # (arom, delo, pi, poly) refused -- "Unsupported struct_conn bond order"
+    explicit = {'sing': 1, 'doub': 2, 'trip': 3, 'quad': 4}
+    if order in explicit:
+      value = explicit[order]
+    elif order in ('?', '.', ''):
+      value = lc.infer_link_order((residues[ia], aa), (residues[ib], ab))
+    else:
+      raise ValueError('rosettafold3: bond order %r on %s/%d/%s - %s/%d/%s is not one atomworks takes (sing, doub, '
+                       'trip, quad, or ? / . to infer it)' % (order, ca, ra, aa, cb, rb, ab))
+    links.append(((ia, xa), (ib, xb), value))
   if not links:
     return batch
   # the polymer links of every linked polymer residue: the leaving groups they take (H2, OXT) are part of the product

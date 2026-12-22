@@ -439,3 +439,62 @@ def test_rf3_free_standard_residue_ligand_keeps_its_ccd_bonds() -> None:
     assert ch[a] == ch[b]
     per_chain[ch[a]] = per_chain.get(ch[a], 0) + 1
   assert per_chain == {'B': 9, 'C': 25, 'D': 24, 'E': 16, 'F': 15}
+
+
+def test_rf3_msa_entity_ignores_ptm_order() -> None:
+  # atomworks' entity is the chains' residue NAMES, so two copies carrying the same modifications are one entity
+  # whatever order the job lists them in: SEP@13,TPO@3 on A and TPO@3,SEP@13 on B are the same homodimer as when both
+  # list them alike (main split it into two entities, which paired the copies: msa_paired row 1 sums 60 against 0)
+  seq = 'MKTAYIAKQRQISFVKSHFSRQ'
+  a3m = '>q\n%s\n>p1\n%s\n' % (seq, seq[:-1] + 'W')
+
+  def homodimer(b_ptms):
+    return _featurise_rf3(fi.Input(name='rf3_ptm_order', rng_seeds=(1,), chains=(
+        fi.ProteinChain(id='A', sequence=seq, ptms=(('SEP', 13), ('TPO', 3)), paired_msa=a3m, unpaired_msa='',
+                        templates=()),
+        fi.ProteinChain(id='B', sequence=seq, ptms=b_ptms, paired_msa=a3m, unpaired_msa='', templates=()))),
+        has_msa=True)
+
+  same, swapped = homodimer((('SEP', 13), ('TPO', 3))), homodimer((('TPO', 3), ('SEP', 13)))
+  for key in ('msa', 'msa_mask', 'msa_paired', 'deletion_matrix', 'profile'):
+    np.testing.assert_array_equal(np.asarray(same[key]), np.asarray(swapped[key]), err_msg=key)
+
+
+def _plp_schiff_base(orders):
+  j = dict(name='rf3_plp', dialect='alphafold3', version=4, modelSeeds=[1], sequences=[
+      {'protein': dict(id='A', sequence='GAKAG', unpairedMsa='', pairedMsa='', templates=[])},
+      {'ligand': dict(id='B', ccdCodes=['PLP'])}], bondedAtomPairs=[[['A', 3, 'NZ'], ['B', 1, 'C4A']]])
+  if orders is not None:
+    j['bondedAtomOrders'] = orders
+  import json
+  return _featurise_rf3(fi.Input.from_json(json.dumps(j)))
+
+
+def test_rf3_declared_bond_orders_as_atomworks_reads_them() -> None:
+  # A Lys-PLP Schiff base declared SINGLE is refused, as stock refuses it ("Unsupported bond-order rearrangement at
+  # PLP/C4A", rc-foundry 1.0.0 + atomworks 3.0.4; its JSON bonds are single, so a JSON job cannot fold this link
+  # there at all): it needs `doub`, or `?` / `.`, which atomworks infers from PLP's C4A=O4A leaving bond (2).
+  # Stock with the bond double: NZ +1, the PLP neutral -- every ref_charge equal.
+  for orders in (None, ['sing']):
+    with pytest.raises(ValueError, match='PLP/C4A'):
+      _plp_schiff_base(orders)
+  for orders in (['doub'], ['?'], ['.']):
+    assert _atom_charge(_plp_schiff_base(orders), 'A', 3, 'NZ') == 1.0
+  # sing..quad are kept and ? / . inferred; atomworks refuses any other order ("Unsupported struct_conn bond order")
+  for order in ('arom', 'delo', 'pi', 'poly'):
+    with pytest.raises(ValueError, match='not one atomworks takes'):
+      _plp_schiff_base([order])
+
+
+def test_rf3_infer_link_order_matches_atomworks() -> None:
+  # link_chemistry.infer_link_order in atomworks 3.0.4, on the same pairs: 2 where a partner's leaving bond is double
+  from alphafold3.constants import chemical_components
+  from alphafold3.model.pipeline import rf3_link_chemistry as lc
+  ccd = chemical_components.Ccd()
+  stock = {(('LYS', 'NZ'), ('PLP', 'C4A')): 2, (('LYS', 'NZ'), ('RET', 'C15')): 2, (('LYS', 'NZ'), ('ATP', 'PG')): 1,
+           (('ASN', 'ND2'), ('NAG', 'C1')): 1, (('CYS', 'SG'), ('CAC', 'AS')): 1, (('CYS', 'SG'), ('HEM', 'CAB')): 1,
+           (('A', "O3'"), ('DA', 'P')): 1, (('SER', 'OG'), ('DFP', 'P')): 1}
+  for (a, b), want in stock.items():
+    got = lc.infer_link_order((lc.residue_from_ccd(a[0], ccd.get(a[0]), finite=True), a[1]),
+                              (lc.residue_from_ccd(b[0], ccd.get(b[0]), finite=True), b[1]))
+    assert got == want, (a, b, got)

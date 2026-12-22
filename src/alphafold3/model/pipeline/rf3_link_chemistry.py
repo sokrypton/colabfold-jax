@@ -486,6 +486,52 @@ def _validate(g, impacted, cache):
                                                                      g.element[a], g.charge[a], deg))
 
 
+def infer_link_order(a, b, cache=None):
+  """link_chemistry.infer_link_order for a declared bond whose order is '?' or '.' (bonds.py: 'sing'..'quad' are
+  kept, '?', '.' and '' inferred, anything else refused). a, b: (Residue, atom name) on two residues.
+
+  The higher of the two partners' CCD leaving-bond types (single if neither has one), capped, for a partner whose
+  start is not single, by its capacity: max(its CCD valence, RDKit's default) minus its retained heavy-atom bonds,
+  raised to the order if RDKit takes the product's valence. Raises where atomworks raises (no capacity left)."""
+  from rdkit import Chem
+  cache = {} if cache is None else cache
+  partners = []
+  for res, name in (a, b):
+    if name not in res.names:
+      raise ValueError('Cannot infer link order: missing CCD atom %s/%s' % (res.code, name))
+    partners.append((res, res.names.index(name)))
+  order = 1
+  for res, i in partners:          # get_leaving_atom_bond_type, as a biotite BondType value
+    groups = _leaving_groups(res).get(i)
+    members = {k for grp in groups for k in grp} if groups else set()
+    for x, y, o, arom in res.bonds:
+      if i in (x, y) and (y if x == i else x) in members and (o != 1 or arom):
+        order = max(order, o + 4 if arom else o)   # AROMATIC_SINGLE.. are 5.., as atomworks' int(bond_type) reads them
+        break
+  for res, i in partners:
+    if order == 1:
+      continue
+    groups = _leaving_groups(res).get(i)
+    leaving = {k for grp in groups for k in grp} if groups else set()
+    total = retained = 0
+    for x, y, o, arom in res.bonds:
+      if i not in (x, y):
+        continue
+      total += o
+      other = y if x == i else x
+      if res.elements[other] not in _HYDROGEN and other not in leaving:
+        retained += o
+    element = res.elements[i]
+    capacity = max(total, Chem.GetPeriodicTable().GetDefaultValence(element.title())) - retained
+    if capacity < order and _valid_valence(element, res.charges[i], retained + order, cache):
+      capacity = order
+    order = min(order, capacity)
+  if order < 1:
+    raise ValueError('Cannot infer link order for %s/%s - %s/%s: retained heavy-atom bonds leave no valence; provide '
+                     'explicit product connectivity' % (a[0].code, a[1], b[0].code, b[1]))
+  return order
+
+
 def link_product_charges(residues, links):
   """Formal charges after atomworks' link chemistry.
 
