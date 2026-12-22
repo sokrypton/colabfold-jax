@@ -2192,6 +2192,42 @@ def _mse_residues(fold_input):
                    for name, pos in c.ptms if name == 'MSE')
 
 
+def _mse_to_met(fold_input):
+  """A copy of `fold_input` with every selenomethionine a plain MET, as the vendor's parser reads it.
+
+  boltz (schema.py: `res_corrected = res_name if res_name != "MSE" else "MET"`), IntelliFold's fork of it, and protenix
+  and its forks (json_to_feature.py: MSE -> MET, SE -> SD) fold MSE as MET: one MET token, SD a sulphur. Stock
+  Protenix v2.0.0 / v1.0.0, Mol-1, OpenDDE v1.1.0 / v2, Boltz-2 and IntelliFold v2.0.4 all give MSE at 6 of a 17-mer
+  the token [N CA C O CB CG SD CE] (sulphur). A declared bond to the selenium follows to SD.
+
+  The input is returned changed, nothing is remembered: the job's output then carries MET, as the vendors write it.
+  """
+  from alphafold3.common import folding_input as fi
+  converted, chains = set(), []
+  for c in fold_input.chains:
+    if isinstance(c, fi.ProteinChain) and any(code == 'MSE' for code, _ in c.ptms):
+      seq = list(getattr(c, '_sequence', c.sequence))
+      for code, pos in c.ptms:
+        if code == 'MSE':
+          seq[pos - 1] = 'M'
+          converted.add((str(c.id), fold_input.authored_residue_id(c.id, pos)))
+      c = type(c)(id=c.id, sequence=''.join(seq), ptms=[m for m in c.ptms if m[0] != 'MSE'],
+                  description=c.description, paired_msa=c.paired_msa, unpaired_msa=c.unpaired_msa,
+                  templates=c.templates)
+    chains.append(c)
+  if not converted:
+    return fold_input
+
+  def end(atom):
+    return (atom[0], atom[1], 'SD') if (str(atom[0]), int(atom[1])) in converted and atom[2] == 'SE' else atom
+
+  import dataclasses
+  pairs = fold_input.bonded_atom_pairs
+  if pairs:
+    pairs = [(end(a), end(b)) for a, b in pairs]
+  return dataclasses.replace(fold_input, chains=chains, bonded_atom_pairs=pairs)
+
+
 def _largest_modified_residue(fold_input):
   """Slots for the biggest modified polymer residue (CCD heavy atoms), so a model that keeps one on a single token, as
   boltz does whatever its size, never truncates or splits it; None when 24 suffice."""
@@ -2421,6 +2457,8 @@ def _check_input_conditioning(fold_input, spec):
 def prepare_input(fold_input, spec, *, ccd=None):
   """The input-side conventions, applied before featurisation: a copy of `fold_input` as the model's featuriser sees it.
 
+  mse_to_met: a selenomethionine is folded as MET (boltz, intellifold, the protenix family); atomize_mse: one token per
+  atom (its tokeniser knows the 20 standard residues only); neither: AF3's one MSE token.
   dedupe_unpaired_msa: the protenix featuriser deduplicates each protein chain's unpaired MSA, ignoring insertions,
   where AF3 keeps a supplied MSA as given (msa_featurizer RawMsa, dedup=True); the paired MSA stays as given in both.
   of3_main_msa: OpenFold3 reads the first N rows of a protein or RNA chain's main MSA (max_seq_counts colabfold_main) and
@@ -2444,6 +2482,8 @@ def prepare_input(fold_input, spec, *, ccd=None):
   )
   _check_input_conditioning(fold_input, spec)
   knobs = spec.featurise
+  if knobs.get('mse_to_met'):
+    fold_input = _mse_to_met(fold_input)
   from alphafold3.model import features as af3_features
   from alphafold3.structure import chemical_components as struc_chem_comps
   struc_chem_comps.UNK_AS_GLY = 'ALA' if knobs.get('ccd_unk') == 'cb' else not knobs.get('ccd_unk')

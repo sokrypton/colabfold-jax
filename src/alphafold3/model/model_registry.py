@@ -1075,6 +1075,19 @@ for _m in ('boltz2', 'intellifold2'):
 # (model_features._free_residues_as_polymers); protenix1 is the same v2.0.0 parser on the v1.0.0 checkpoint
 for _m in ('protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2'):
   _FEATURISE.setdefault(_m, {})['free_residue_one_token'] = True
+# SELENOMETHIONINE, each family as its own featuriser reads it (MSE at 6 of a 17-mer, stock featurisers 2026-12-22):
+#   mse_to_met  - one MET token, SD a sulphur (model_features._mse_to_met): boltz2 (schema.py MSE -> MET), intellifold2
+#                 (its fork), protenix1/2, mol1, opendde v1/v2 (json_to_feature MSE -> MET) - 17 tokens, [.. CG SD CE]
+#   atomize_mse - one token an atom, its tokeniser knowing the 20 standard residues only: rosettafold3 (atomworks 2.2.1),
+#                 chai1, esmfold2 (above), helixfold3 (above) - 24 tokens; openfold3/openbind0 by its
+#                 tokenize_atom_array (a non-canonical residue is atomised; the query path never calls
+#                 convert_MSE_to_MET, a training-data cleanup)
+#   neither     - AlphaFold 3 and the rest: one MSE token, SE kept. (bioemu2 atomises too - 24 tokens stock - and its
+#                 own graph, bioemu2_features, already does: res_type and elements equal to stock with AF3's one token)
+for _m in ('boltz2', 'intellifold2', 'protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2'):
+  _FEATURISE.setdefault(_m, {})['mse_to_met'] = True
+for _m in ('rosettafold3', 'chai1', 'openfold3', 'openbind0'):
+  _FEATURISE.setdefault(_m, {})['atomize_mse'] = True
 
 
 # TERMINAL ATOMS. of3 removes them explicitly and says why:
