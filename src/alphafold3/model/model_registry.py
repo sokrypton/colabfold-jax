@@ -654,6 +654,12 @@ _WIDENERS = {
 # Featurisation knobs each family REQUIRES: conventions its weights were trained
 # under that the input pipeline has to reproduce. Not preferences -- getting one
 # wrong is silent, and shows up as a fold that is merely mediocre.
+# The A/B arm AF3_NO_PX_DEDUPE_MSA switched off a protenix self-MSA dedupe that no longer exists (stock Protenix
+# v2.0.0 gives the query twice, as AF3 does): refused rather than silently doing nothing.
+if os.environ.get('AF3_NO_PX_DEDUPE_MSA'):
+  raise RuntimeError('AF3_NO_PX_DEDUPE_MSA is retired: the protenix family no longer deduplicates its self MSA '
+                     '(stock Protenix v2.0.0 featurises a chain with no alignment as the query twice), so there is '
+                     'nothing for it to switch off. Unset it.')
 _FEATURISE = {
     # BioEmu2 reads its own feature dict (pipeline/bioemu2_features.py), built
     # from the fold input; the AF3 batch only carries it and the output layout.
