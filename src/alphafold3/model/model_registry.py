@@ -979,6 +979,9 @@ _FEATURISE = {
                          # atomworks keeps OXT/OP3 of an atomised residue only at the chain end
                          drop_inner_terminal_atoms=True,
                          restype_alignment=True,
+                         # atomworks types every token by its residue name (encoding.py: restype = encode(res_name)),
+                         # so a free GLU, TRP, A or DA ligand reads its own residue type, not UNK
+                         ligand_residue_restype=True,
                          # rf3_msa: rows, caps and dense stacking as atomworks builds them (model_features._rf3_msa)
                          rf3_msa=not os.environ.get('AF3_NO_RF3_MSA'),
                          # native gives a modified nucleotide's atomised tokens the protein UNK too (5CM: 20)
@@ -986,7 +989,8 @@ _FEATURISE = {
                          atomized_backbone_bonds=True,
                          # atomworks keeps a modified (atomised) residue's bond to a ligand, drops polymer-polymer ones
                          declared_polymer_bonds=not os.environ.get('AF3_NO_DECLARED_BONDS') and 'ligand',
-                         # atomworks atomises a residue covalently bound to a ligand (covalent_modifications.py)
+                         # atomworks atomises a residue covalently bound to a ligand (covalent_modifications.py); its
+                         # pn_unit ids, entities and copies follow atomworks too (model_features._ligand_bonded_units)
                          atomize_ligand_bonded=not os.environ.get('AF3_NO_RF3_ATOMIZE_BONDED'),
                          # atomworks recharges a declared bond's atoms from their bond degree (Asn ND2 +1)
                          declared_bond_charge=not os.environ.get('AF3_NO_RF3_BOND_CHARGE'),

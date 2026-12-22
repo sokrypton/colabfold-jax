@@ -3508,8 +3508,19 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
 
 
 def _ligand_bonded_units(batch, fold_input):
-  """atomworks moves a residue it atomises for a ligand bond into the ligand's pn_unit: its tokens take the ligand's
-  asym_id, keep their entity, and are the entity's next copy (sym_id).
+  """RoseTTAFold3's asym_id, entity_id and sym_id, as atomworks 2.2.1 numbers them (stock RF3, foundry 4010e3e2e).
+
+  atomworks' unit is the pn_unit: a polymer chain, or a set of ligand chains joined by declared bonds
+  (add_pn_unit_id_annotation: pn_unit_id ','.join(sorted(chain ids)), pn_unit_iid each id + '_1').
+    entity   chain entities are numbered over the chain ids sorted as TEXT, then pn_unit entities over the sorted
+             pn_unit ids, each new key taking the next number (annotate_entities) -- before any residue moves.
+    move     a polymer residue bonded to a ligand is atomised and moved into that ligand's pn_unit, keeping its
+             entity (flag_and_reassign_covalent_modifications). The loop walks the declared bonds in order and each
+             one moves the WHOLE residue, so a residue bonded to two ligand units ends in the LAST one's.
+    asym_id  the rank of the token's pn_unit_iid among the sorted (TEXT) iids: 'AA_1' < 'A_1' < 'B_1'.
+    sym_id   the rank of the pn_unit_iid within its entity, same sort (get_within_entity_idx).
+  Ids are 1-based here where atomworks counts from 0. Token ORDER is left as featurised: atomworks orders chains by id
+  as text too, but the network is equivariant to a permutation of whole chains.
 
   Keep all retained adjacency here, matching RF3's supplied-AtomArray path:
   InferenceInput.from_atom_array -> AnnotateCovalentModifications -> AtomWorks'
@@ -3517,30 +3528,84 @@ def _ligand_bonded_units(batch, fold_input):
   annotated-CIF documentation for the distinct native file-parser policy.
   """
   from alphafold3.model import features as af3_features
-  atomized = af3_features.ATOMIZED_RESIDUES
   layout = batch.get('token_atoms_layout')
-  if not atomized or layout is None:
+  if layout is None or fold_input is None:
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
-  chain = layout.chain_id[:, 0].astype(str)
-  res = layout.res_id[:, 0].astype(int)
-  asym, entity, sym = (np.array(batch[k]) for k in ('asym_id', 'entity_id', 'sym_id'))
-  asym_of = {c: int(asym[np.flatnonzero(chain == c)[0]]) for c in set(chain) if c}
-  new_sym = {}
-  ligands = {str(c.id) for c in fold_input.chains if isinstance(c, input_lib.Ligand)}
-  for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
-    poly, lig = (a, b) if (str(a[0]), int(a[1])) in atomized else (b, a)
-    # Backbone neighbors do not move an atomized residue into a ligand unit.
-    if (str(poly[0]), int(poly[1])) not in atomized or str(lig[0]) not in ligands or str(lig[0]) not in asym_of:
-      continue
-    toks = np.flatnonzero((chain == str(poly[0])) & (res == int(poly[1])))
-    if not len(toks):
-      continue
-    e, unit = int(entity[toks[0]]), asym_of[str(lig[0])]
-    if (e, unit) not in new_sym:
-      new_sym[(e, unit)] = int(sym[entity == e].max()) + 1
-    asym[toks], sym[toks] = unit, new_sym[(e, unit)]
-  batch['asym_id'], batch['sym_id'] = asym, sym
+  real = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
+  amask = np.asarray(batch['ref_mask']).astype(bool)
+  first = np.where(amask.any(-1), amask.argmax(-1), 0)
+  rows = np.arange(amask.shape[0])
+  chain = np.asarray(layout.chain_id)[rows, first].astype(str)
+  res = np.asarray(layout.res_id)[rows, first].astype(int)
+  present = set(chain[real])
+  chains = [c for c in fold_input.chains if str(c.id) in present]
+  ligands = {str(c.id) for c in chains if isinstance(c, input_lib.Ligand)}
+  pairs = tuple(getattr(fold_input, 'bonded_atom_pairs', None) or ())
+
+  def chain_key(c):
+    if isinstance(c, input_lib.Ligand):
+      return ('ligand', tuple(c.ccd_ids) if c.ccd_ids else ('smiles', str(c.smiles)))
+    return (type(c).__name__, tuple(c.to_ccd_sequence()))
+  key_of = {str(c.id): chain_key(c) for c in chains}
+
+  # pn_units: ligand chains joined by a declared bond are one
+  root = {cid: cid for cid in ligands}
+  def find(x):
+    while root[x] != x:
+      root[x] = root[root[x]]
+      x = root[x]
+    return x
+  lig_bonds = []
+  for a, b in pairs:
+    ca, cb = str(a[0]), str(b[0])
+    if ca in ligands and cb in ligands and ca != cb:
+      root[find(ca)] = find(cb)
+      lig_bonds.append((a, b))
+  members = {}
+  for cid in ligands:
+    members.setdefault(find(cid), []).append(cid)
+  unit_id = {str(c.id): str(c.id) for c in chains}
+  for group in members.values():
+    for cid in group:
+      unit_id[cid] = ','.join(sorted(group))
+  iid = lambda uid: ','.join(f'{x}_1' for x in uid.split(','))
+
+  # pn_unit entities, numbered over the sorted pn_unit ids
+  def unit_key(uid):
+    ids = uid.split(',')
+    if len(ids) == 1:
+      return ('unit', key_of[ids[0]])
+    inside = set(ids)
+    bonds = sorted(tuple(sorted(((key_of[str(x[0])], int(x[1]), str(x[2])), (key_of[str(y[0])], int(y[1]), str(y[2])))))
+                   for x, y in lig_bonds if str(x[0]) in inside)
+    return ('unit', tuple(sorted(key_of[i] for i in ids)), tuple(bonds))
+  entity_of_unit, numbered = {}, {}
+  for uid in sorted(set(unit_id.values())):
+    entity_of_unit[uid] = numbered.setdefault(unit_key(uid), len(numbered) + 1)
+
+  # a residue bonded to a ligand moves into the ligand's pn_unit; the last declared bond decides
+  atomized = af3_features.ATOMIZED_RESIDUES
+  moved = {}
+  for a, b in pairs:
+    for poly, lig in ((a, b), (b, a)):
+      if str(lig[0]) in ligands and str(poly[0]) not in ligands and (str(poly[0]), int(poly[1])) in atomized:
+        moved[(str(poly[0]), int(poly[1]))] = iid(unit_id[str(lig[0])])
+
+  tok_iid = np.array([moved.get((c, int(r)), iid(unit_id[c])) if ok else '' for c, r, ok in zip(chain, res, real)],
+                     dtype=object)
+  tok_entity = np.array([entity_of_unit[unit_id[c]] if ok else 0 for c, ok in zip(chain, real)])
+  asym_rank = {u: k for k, u in enumerate(sorted(set(tok_iid[real])), start=1)}
+  sym_rank = {}
+  for e in sorted(set(tok_entity[real])):
+    for k, u in enumerate(sorted(set(tok_iid[real & (tok_entity == e)])), start=1):
+      sym_rank[(e, u)] = k
+  asym, entity, sym = (np.array(batch[k], copy=True) for k in ('asym_id', 'entity_id', 'sym_id'))
+  for t in np.flatnonzero(real):
+    asym[t] = asym_rank[tok_iid[t]]
+    entity[t] = tok_entity[t]
+    sym[t] = sym_rank[(tok_entity[t], tok_iid[t])]
+  batch['asym_id'], batch['entity_id'], batch['sym_id'] = asym, entity, sym
   return batch
 
 
