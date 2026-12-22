@@ -2520,17 +2520,20 @@ def _free_mse_atom_order(batch, fold_input):
   """A free MSE read as MET keeps MSE's atom order: its token's slots are put in MSE's CCD heavy-atom order (SE named
   SD), OXT moving from MET's last slot to after O. The per-slot features move with their atom; a gather naming an atom
   (pseudo-beta, a bond) follows it; the query/key layouts follow the slots, which is what puts the atoms in that order.
+  Returns {token: perm} (new slot i holds old slot perm[i]) for the structural batch, which OpenDDE builds from a
+  fresh featurisation in MET's order (_free_mse_structural_gather).
   """
   from alphafold3.constants import decoded_ccd
   chains = {str(c.id) for c in fold_input.chains if isinstance(c, _FreeSelenomethionine)}
   layout = batch.get('token_atoms_layout')
   if not chains or layout is None:
-    return batch
+    return {}
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   entry = decoded_ccd.get_ccd().get('MSE')
   order = ['SD' if n == 'SE' else n for n, e in zip(entry['_chem_comp_atom.atom_id'], entry['_chem_comp_atom.type_symbol'])
            if e not in ('H', 'D')]
   num_tokens, num_slots = np.asarray(batch['ref_mask']).shape
+  perms = {}
   for t in np.flatnonzero(np.isin(layout.chain_id[:, 0].astype(str), list(chains))):
     names = [str(n) for n in layout.atom_name[t]]
     live = [n for n in names if n]
@@ -2549,6 +2552,7 @@ def _free_mse_atom_order(batch, fold_input):
       arr = getattr(layout, field, None)
       if arr is not None and getattr(arr, 'shape', ())[:2] == (num_tokens, num_slots):
         arr[t] = arr[t][perm]
+    perms[int(t)] = perm
     inverse = np.argsort(perm)
     if 'residue_center_index' in batch:          # a slot index: the centre atom's new slot
       rci = np.array(batch['residue_center_index'], copy=True); rci[t] = inverse[int(rci[t])]
@@ -2559,6 +2563,21 @@ def _free_mse_atom_order(batch, fold_input):
       hit = ((idx // num_slots) == t) & np.asarray(batch[key.replace(':gather_idxs', ':gather_mask')], bool)
       idx[hit] = t * num_slots + inverse[idx[hit] % num_slots]
       batch[key] = idx
+  return perms
+
+
+def _free_mse_structural_gather(batch, perms):
+  """OpenDDE's structural batch comes from refeaturise(), a featurisation with the free MSE token still in MET's slot
+  order, so structbook/residue_atom_gather's rows for it index MET's slots. Its structural tokens are already in the
+  order stock OpenDDE gives (backbone N CA C O OXT, then CB CG SD CE), so only the residue side is re-indexed: row t,
+  slot i, reads what MET's slot perm[i] read."""
+  key = 'structbook/residue_atom_gather'
+  if not perms or key not in batch:
+    return batch
+  gather = np.array(batch[key], copy=True)
+  for t, perm in perms.items():
+    gather[t] = gather[t][perm]
+  batch[key] = gather
   return batch
 
 
@@ -3040,10 +3059,11 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _of3_msa_rows(batch, fold_input)
   if knobs.get('native_nonprotein_msa'):
     _native_nonprotein_msa(batch)
+  mse_perms = {}
   if knobs.get('free_residue_one_token'):
     _free_residue_msa(batch)
     if fold_input is not None:
-      _free_mse_atom_order(batch, fold_input)
+      mse_perms = _free_mse_atom_order(batch, fold_input)
   if knobs.get('complex_msa_profile'):
     _complex_msa_profile(batch)
   if knobs.get('esm_deletion_mean'):
@@ -3102,6 +3122,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     from alphafold3.model.pipeline import structural_features
     batch = structural_features.attach_structural_batch(
         batch, refeaturise, struct_num_tokens=knobs.get('struct_num_tokens'))
+    batch = _free_mse_structural_gather(batch, mse_perms)
     if knobs.get('padded_keys'):
       # the structural-token layout has its own atom windows, and it is the one
       # the diffusion runs on -- both need the convention.
