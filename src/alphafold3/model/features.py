@@ -2466,8 +2466,16 @@ class AtomCrossAtt:
       elif flat_to_key_gathers[row, -1] > num_atoms - 1:
         overflow = flat_to_key_gathers[row, -1] - (num_atoms - 1)
         flat_to_key_gathers[row, :] -= overflow
-    # Create the keys layout.
-    keys_layout = padded_flat_layout[flat_to_key_gathers]
+    # Create the keys layout. A job padded to fewer atoms than one key subset
+    # (buckets=None: a dipeptide pads to 64, a lone ion to 32) still gathers a
+    # whole key subset, so the keys read from a layout padded to that subset;
+    # the extra slots are empty atoms and are masked like any padding.
+    keys_flat_layout = (
+        padded_flat_layout
+        if padding_shapes.num_atoms >= keys_subset_size
+        else flat_layout.copy_and_pad_to((keys_subset_size,))
+    )
+    keys_layout = keys_flat_layout[flat_to_key_gathers]
 
     # Create gather indices for conversion between token atoms layout,
     # queries layout and keys layout.
