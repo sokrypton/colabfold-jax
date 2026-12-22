@@ -349,3 +349,41 @@ def test_esmfold2_unknown_nucleotide_ref_pos_zeroed():
       for x in esmfold2_ref_pos.REF_POS['UNK'][name]
   )
   assert np.max(np.abs(unk_prot_pos)) == pytest.approx(expected_max, abs=1e-5)
+
+
+def test_esmfold2_prefetch_replays_unaugmented_draws(monkeypatch):
+  """With augment_ref_pos off the serial loop draws no rotation, so the prefetch must not either.
+
+  Otherwise every conformer after the first is embedded under a seed nobody asks for and each
+  ligand is embedded twice. The seeds the loop requests must all have been prefetched.
+  """
+  from alphafold3.data.tools import rdkit_utils
+
+  prefetched, requested = [], []
+  real_conformer = rdkit_utils.get_random_conformer
+
+  def record_prefetch(jobs, max_workers):
+    prefetched.extend(seed for _, seed, _, _ in jobs)
+
+  def record_request(mol, random_seed, max_iterations, logging_name):
+    requested.append(random_seed)
+    return real_conformer(mol=mol, random_seed=random_seed,
+                          max_iterations=max_iterations, logging_name=logging_name)
+
+  monkeypatch.setattr(rdkit_utils, 'prefetch_conformers', record_prefetch)
+  monkeypatch.setattr(rdkit_utils, 'get_random_conformer', record_request)
+  fi = folding_input.Input(
+      name='prefetch',
+      rng_seeds=[3],
+      chains=[
+          folding_input.ProteinChain(
+              id='A', sequence='ACDG', ptms=[],
+              unpaired_msa='', paired_msa='', templates=[]
+          ),
+          folding_input.Ligand(id='B', ccd_ids=['ATP']),
+          folding_input.Ligand(id='C', ccd_ids=['GOL']),
+      ],
+  )
+  _featurise_esmfold2(fi)
+  assert len(requested) > 1
+  assert set(requested) <= set(prefetched), (requested, prefetched)
