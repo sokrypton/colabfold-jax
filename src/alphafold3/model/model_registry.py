@@ -1006,7 +1006,8 @@ _FEATURISE = {
                          # atomworks atomises a residue covalently bound to a ligand (covalent_modifications.py); its
                          # pn_unit ids, entities and copies follow atomworks too (model_features._ligand_bonded_units)
                          atomize_ligand_bonded=not os.environ.get('AF3_NO_RF3_ATOMIZE_BONDED'),
-                         # atomworks recharges a declared bond's atoms from their bond degree (Asn ND2 +1)
+                         # atomworks' link chemistry sets the charges at a declared bond (model_features
+                         # _declared_bond_charge, rf3_link_chemistry.py)
                          declared_bond_charge=not os.environ.get('AF3_NO_RF3_BOND_CHARGE'),
                          # atomworks atomises an unknown amino acid (X -> UNK) like any non-standard residue
                          atomize_unknown=not os.environ.get('AF3_NO_RF3_ATOMIZE_UNK'),
