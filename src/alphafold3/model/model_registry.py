@@ -940,6 +940,9 @@ _FEATURISE = {
                          # (model_features._boltz_msa variant 'intellifold2'; stock-IntelliFold paired_msa:
                          # target_feat corr 0.9957 without it)
                          boltz_msa=('intellifold2' if not os.environ.get('AF3_NO_IF2_BOLTZ_MSA') else False),
+                         # its tokeniser (tokenize/boltz.py, struct.connections) makes every declared bond a token
+                         # bond, polymer-polymer included, as boltz2's: a head-to-tail A1 N - A8 C is token bond (0, 7)
+                         declared_polymer_bonds=True,
                          # 'query', as boltz2: the featuriser IntelliFold forks
                          # keeps the a3m as given, query once, WITH alignments
                          # too -- a 4-row a3m is 4 rows where AF3 builds 5

@@ -2807,11 +2807,15 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _dna_gap_msa(batch)
   if knobs.get('hf3_features'):
     _hf3_features(batch)
-  if knobs.get('boltz_msa') and fold_input is not None and 'msa' in batch:
+  boltz_builds = bool(knobs.get('boltz_msa') and fold_input is not None and 'msa' in batch)
+  if knobs.get('modified_restype') == 'protein_letter' and fold_input is not None:
+    # before _boltz_msa, which takes its query row from msa[0] and profiles each chain over its own rows
+    _modified_restype_protein_letter(batch, fold_input, rebuild_profile=not boltz_builds)
+  if boltz_builds:
     _boltz_msa(batch, fold_input, knobs['boltz_msa'] if isinstance(knobs['boltz_msa'], str) else 'boltz2')
   if knobs.get('rf3_msa') and fold_input is not None and 'msa' in batch:
     _rf3_msa(batch, fold_input)
-  boltz_built = bool(knobs.get('boltz_msa') and fold_input is not None and 'msa' in batch)
+  boltz_built = boltz_builds
   if knobs.get('dedupe_self_msa') == 'query' and not boltz_built:
     # (_boltz_msa writes boltz's rows itself, the query once -- or twice when a keyed query pairs into a row of its
     # own, which this would drop)
@@ -2830,8 +2834,6 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _rdkit_bond_orders(batch, fold_input)
   if knobs.get('smiles_atom_names') == 'boltz' and fold_input is not None:
     _boltz_smiles_atom_names(batch, fold_input)
-  if knobs.get('modified_restype') == 'protein_letter' and fold_input is not None:
-    _modified_restype_protein_letter(batch, fold_input)
   if knobs.get('modified_restype') in ('protein_unknown', 'hf3') and fold_input is not None:
     _modified_restype_protein_unknown(batch, fold_input,
                                       nucleic_unknown=knobs['modified_restype'] == 'hf3')
@@ -3034,7 +3036,7 @@ def _of3_paired_query_row(batch, fold_input):
     batch[k] = np.concatenate([v[:1], row, v[1:-1]], 0)
 
 
-def _modified_restype_protein_letter(batch, fold_input):
+def _modified_restype_protein_letter(batch, fold_input, rebuild_profile=True):
   """IntelliFold's type for a modified residue: its CCD one-letter code read
   through the PROTEIN letter table, else protein UNK -- for a nucleotide too.
 
@@ -3044,6 +3046,11 @@ def _modified_restype_protein_letter(batch, fold_input):
   row and profile follow, as the restype writes them in its featuriser.
   Measured against stock IntelliFold v2.0.4 (vendor_native_parity rna_mod,
   dna_mod).
+
+  rebuild_profile=False when _boltz_msa runs next: it takes this query row and
+  profiles each chain over that chain's own rows, where a rebuild over every
+  live row counted the protein's homolog rows in a nucleic chain's column (its
+  profile 2/3 gap with two homologs; stock: the query one-hot).
   """
   from alphafold3.constants import decoded_ccd
   ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
@@ -3073,7 +3080,8 @@ def _modified_restype_protein_letter(batch, fold_input):
     batch['aatype'] = aatype
     if msa is not None:
       batch['msa'] = msa
-      _rebuild_profile(batch)
+      if rebuild_profile:
+        _rebuild_profile(batch)
   return batch
 
 
