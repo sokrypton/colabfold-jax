@@ -328,7 +328,10 @@ def _restore_protenix_dn_rows(params) -> None:
     # converted again (converters/protenix2.py, converters/mol1.py).
     raise ValueError(
         'Protenix weights lack the DNA-unknown projection rows (protenix_dn): '
-        'this blob predates them. Reconvert the checkpoint.')
+        'this blob predates them. A downloaded copy: delete its directory '
+        '(~/.cache/alphafold3/weights/<model>[-fp16|-int8]/, or under $AF3_WEIGHTS_DIR) and '
+        'run again to fetch the current one; a local conversion: reconvert '
+        'the checkpoint (converters/protenix2.py, converters/mol1.py).')
   for scope in scopes:
     projection = params[scope]
     weights = projection['weights']
@@ -355,8 +358,10 @@ def _restore_opendde_dn_rows(params) -> None:
     # a warning. A blob without them predates them and has to be reconverted.
     raise ValueError(
         'OpenDDE weights lack the DNA-unknown projection and role records '
-        '(opendde_dn): this blob predates them. Reconvert the checkpoint '
-        '(converters/opendde.py).')
+        '(opendde_dn): this blob predates them. A downloaded copy: delete its '
+        'directory (~/.cache/alphafold3/weights/<model>[-fp16|-int8]/, or under '
+        '$AF3_WEIGHTS_DIR) and run again to fetch the current one; a local '
+        'conversion: reconvert the checkpoint (converters/opendde.py).')
   for name in scopes:
     record = params[name]
     weights = record['weights']
