@@ -65,6 +65,7 @@ jobs:
           src/alphafold3/model/pipeline/model_features_test.py \
           src/alphafold3/model/pipeline/typed_bond_features_test.py \
           src/alphafold3/model/model_stages_test.py \
+          src/alphafold3/model/network/structural_tokens_test.py \
           src/alphafold3/model/pipeline/template_policy_test.py \
           src/alphafold3/model/network/chai1_template_coverage_test.py \
           src/alphafold3/model/model_registry_test.py \

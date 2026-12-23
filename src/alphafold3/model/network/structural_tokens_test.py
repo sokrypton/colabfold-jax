@@ -17,6 +17,26 @@ from alphafold3.model.network import structural_tokens as st
 _GIB = 1024 ** 3
 
 
+def _scan_counts(eqn):
+  """(num_consts, num_carry) of a scan eqn, under the params of jax 0.10 and of 0.11.
+
+  jax 0.10 names the counts (num_consts, num_carry); jax 0.11 gives the flat
+  in-tree instead (ft_in = (consts, carry, xs), a length a leaf count). Reading only
+  the first, the carry was never aliased on 0.11 and every scan-carried buffer
+  counted twice: the 4ndz expander read 26.47 GiB there against 15.08 on 0.10.2.
+  """
+  params = eqn.params
+  if 'num_carry' in params:
+    return params.get('num_consts', 0), params['num_carry']
+  if 'ft_in' in params:
+    # a flat tree of (consts, carry, xs); its elements' lengths are leaf counts
+    parts = getattr(params['ft_in'], 'elts', params['ft_in'])
+    consts, carry = len(parts[0]), len(parts[1])
+    assert consts + carry <= len(eqn.invars), params['ft_in']
+    return consts, carry
+  raise AssertionError(f'scan eqn without a carry count: {sorted(params)}')
+
+
 def _jaxpr_peak_bytes(fn, *args):
   """Device-independent JAXPR live peak bytes (with XLA view/in-place/scan-carry aliasing)."""
   closed = jax.make_jaxpr(fn)(*args)
@@ -53,8 +73,7 @@ def _jaxpr_peak_bytes(fn, *args):
         if last_use.get(v0, -1) <= idx and v0 in live:
           aliased = live[v0]
       elif pname == 'scan':
-        nc = eqn.params.get('num_consts', 0)
-        n_carry = eqn.params.get('num_carry', 0)
+        nc, n_carry = _scan_counts(eqn)
         for ci in range(n_carry):
           vin = eqn.invars[nc + ci]
           vout = eqn.outvars[ci]
@@ -91,7 +110,7 @@ def _jaxpr_peak_bytes(fn, *args):
                         if isinstance(v, jcore.Var) and hasattr(v.aval, 'size'))
           stack_out_b = 0
           if pname == 'scan':
-            n_carry = eqn.params.get('num_carry', 0)
+            n_carry = _scan_counts(eqn)[1]
             stack_out_b = sum(
                 _nbytes(v.aval) for v in eqn.outvars[n_carry:]
                 if isinstance(v, jcore.Var) and hasattr(v.aval, 'size'))
@@ -258,26 +277,30 @@ def test_4ndz_expander_refiner_confidence_jaxpr_peak_memory(monkeypatch):
   # Adding z_res (3.54 GiB) + weights (~1.3 GiB) stays < 30 GiB on a 40 GiB card.
   assert ref4_peak_gib < 27.0, f'4ndz refiner 4-blk peak {ref4_peak_gib:.2f} GiB >= 27 GiB'
 
-  # 3. OpenDDEConfidenceHead on residue trunk (R=1927, c_z=512)
-  def conf_fn(s_in, s_tr, z_tr, rep, a2t, a2ta, sm):
-    return opendde_confidence.OpenDDEConfidenceHead(
-        C_S, C_Z, C_IN, gc)(s_in, s_tr, z_tr, rep, a2t, a2ta, sm)
-
-  conf_t = hk.transform(conf_fn)
+  # 3. OpenDDEConfidenceHead on residue trunk (R=1927, c_z=512). At 1,927 tokens the
+  # model runs it in float32, as stock OpenDDE does up to 2,560
+  # (model_config.FP32_CONFIDENCE_HEAD); above that, in bfloat16.
   rep_spec = jax.ShapeDtypeStruct((R, 3), jnp.float32)
   a2t_spec = jax.ShapeDtypeStruct((R * 24,), jnp.int32)
   a2ta_spec = jax.ShapeDtypeStruct((R * 24,), jnp.int32)
   r_sm_spec = jax.ShapeDtypeStruct((R,), jnp.float32)
-  conf_params = jax.eval_shape(conf_t.init, key, s_in_spec, s_res_spec, z_res_spec,
-                               rep_spec, a2t_spec, a2ta_spec, r_sm_spec)
-  conf_out = jax.eval_shape(conf_t.apply, conf_params, key, s_in_spec, s_res_spec, z_res_spec,
-                            rep_spec, a2t_spec, a2ta_spec, r_sm_spec)
-  assert conf_out['predicted_aligned_error_logits'].dtype == jnp.float32
-  assert conf_out['predicted_lddt'].dtype == jnp.float32
-  conf_peak_gib = _jaxpr_peak_bytes(
-      conf_t.apply, conf_params, key, s_in_spec, s_res_spec, z_res_spec, rep_spec,
-      a2t_spec, a2ta_spec, r_sm_spec) / _GIB
-  assert conf_peak_gib < 26.0, f'4ndz OpenDDEConfidenceHead peak {conf_peak_gib:.2f} GiB >= 26 GiB'
+  for conf_gc, bound in ((_opendde_v2_gc('none'), 30.0), (gc, 26.0)):
+    def conf_fn(s_in, s_tr, z_tr, rep, a2t, a2ta, sm, conf_gc=conf_gc):
+      return opendde_confidence.OpenDDEConfidenceHead(
+          C_S, C_Z, C_IN, conf_gc)(s_in, s_tr, z_tr, rep, a2t, a2ta, sm)
+
+    conf_t = hk.transform(conf_fn)
+    conf_params = jax.eval_shape(conf_t.init, key, s_in_spec, s_res_spec, z_res_spec,
+                                 rep_spec, a2t_spec, a2ta_spec, r_sm_spec)
+    conf_out = jax.eval_shape(conf_t.apply, conf_params, key, s_in_spec, s_res_spec, z_res_spec,
+                              rep_spec, a2t_spec, a2ta_spec, r_sm_spec)
+    assert conf_out['predicted_aligned_error_logits'].dtype == jnp.float32
+    assert conf_out['predicted_lddt'].dtype == jnp.float32
+    conf_peak_gib = _jaxpr_peak_bytes(
+        conf_t.apply, conf_params, key, s_in_spec, s_res_spec, z_res_spec, rep_spec,
+        a2t_spec, a2ta_spec, r_sm_spec) / _GIB
+    assert conf_peak_gib < bound, (
+        f'4ndz OpenDDEConfidenceHead ({conf_gc.bfloat16}) peak {conf_peak_gib:.2f} GiB >= {bound} GiB')
 
 
 def test_opendde_confidence_head_plddt_and_dtype_parity():

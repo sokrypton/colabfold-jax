@@ -1007,6 +1007,9 @@ class Model(hk.Module):
         'residue_index': residue_batch.token_features.residue_index,
         'asym_id': residue_batch.token_features.asym_id,
     }
+    # in the trunk's precision: stock OpenDDE (v1.1.0 and 2.0.0) runs the expander and
+    # the refiner under its bf16 autocast at every size -- unlike its confidence head
+    # (model_config.FP32_CONFIDENCE_HEAD), they have no skip_amp switch
     dtype = utils.compute_dtype(gc)
     with utils.bfloat16_context():
       tf_struct, s_struct, z_struct, attn_bias = (
@@ -1447,13 +1450,18 @@ class Model(hk.Module):
       # the pLDDT/resolved einsum runs over the dense (token, atom-slot) layout
       a2t = jnp.repeat(jnp.arange(n_res), max_atoms)
       a2ta = jnp.tile(jnp.arange(max_atoms), n_res)
+      conf_config = self.global_config
+      if n_res <= model_config.FP32_CONFIDENCE_HEAD.get(self.global_config.model, -1):
+        # stock OpenDDE's float32 confidence head (model_config.FP32_CONFIDENCE_HEAD)
+        conf_config = copy.copy(self.global_config)
+        conf_config.bfloat16 = 'none'
       def _conf(dense_atom_positions):
         rep = atom_layout.convert(
             batch.pseudo_beta_info.token_atoms_to_pseudo_beta,
             dense_atom_positions, layout_axes=(-3, -2))         # (n_res, 3)
         return opendde_confidence.OpenDDEConfidenceHead(
             self.config.evoformer.seq_channel, self.config.evoformer.pair_channel,
-            embeddings['target_feat'].shape[-1], self.global_config)(
+            embeddings['target_feat'].shape[-1], conf_config)(
                 embeddings['target_feat'], embeddings['single'], embeddings['pair'], rep,
                 a2t, a2ta, batch.token_features.mask)
       logits = mapping.sharded_map(_conf, in_axes=0)(samples['atom_positions'])
