@@ -116,14 +116,14 @@ def test_bug3_mse_converted_to_met_for_opendde_v2():
   assert (roles != 0).all()
   assert roles[parents == 1].tolist() == [1, 2]
 
-  # Output structure retains MSE/SE/SE identity so downstream mmCIF checks match the input.
+  # Output carries MET with SD, as genuine OpenDDE writes it (model_features._mse_to_met).
   out = batch['empty_output_struc'].item()
   res2 = (out.chain_id == 'A') & (out.res_id == 2)
-  assert set(out.res_name[res2]) == {'MSE'}
-  assert 'SE' in set(out.atom_name[res2])
-  assert 'SD' not in set(out.atom_name[res2])
-  se_mask = res2 & (out.atom_name == 'SE')
-  assert set(out.atom_element[se_mask]) == {'SE'}
+  assert set(out.res_name[res2]) == {'MET'}
+  assert 'SD' in set(out.atom_name[res2])
+  assert 'SE' not in set(out.atom_name[res2])
+  sd_mask = res2 & (out.atom_name == 'SD')
+  assert set(out.atom_element[sd_mask]) == {'S'}
 
 
 def test_bug6_declared_nonpolymer_cap_bonds_preserved():

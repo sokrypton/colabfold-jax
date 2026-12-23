@@ -2319,9 +2319,6 @@ def _mse_residues(fold_input):
                    for name, pos in c.ptms if name == 'MSE')
 
 
-MSE_CONVERTED_RESIDUES: frozenset[tuple[str, int]] = frozenset()
-
-
 def _mse_to_met(fold_input):
   """A copy of `fold_input` with every selenomethionine a plain MET, as the vendor's parser reads it.
 
@@ -2329,8 +2326,9 @@ def _mse_to_met(fold_input):
   and its forks (json_to_feature.py: MSE -> MET, SE -> SD) fold MSE as MET: one MET token, SD a sulphur. Stock
   Protenix v2.0.0 / v1.0.0, Mol-1, OpenDDE v1.1.0 / v2, Boltz-2 and IntelliFold v2.0.4 all give MSE at 6 of a 17-mer
   the token [N CA C O CB CG SD CE] (sulphur). A declared bond to the selenium follows to SD.
+
+  The input is returned changed, nothing is remembered: the job's output then carries MET, as the vendors write it.
   """
-  global MSE_CONVERTED_RESIDUES
   from alphafold3.common import folding_input as fi
   converted, chains = set(), []
   for c in fold_input.chains:
@@ -2344,7 +2342,6 @@ def _mse_to_met(fold_input):
                   description=c.description, paired_msa=c.paired_msa, unpaired_msa=c.unpaired_msa,
                   templates=c.templates)
     chains.append(c)
-  MSE_CONVERTED_RESIDUES = frozenset(converted)
   if not converted:
     return fold_input
 
@@ -2356,33 +2353,6 @@ def _mse_to_met(fold_input):
   if pairs:
     pairs = [(end(a), end(b)) for a, b in pairs]
   return dataclasses.replace(fold_input, chains=chains, bonded_atom_pairs=pairs)
-
-
-def _restore_mse_output_struc(batch):
-  """Keep MSE/SE identity in empty_output_struc after _mse_to_met converted model features to MET/SD."""
-  if not MSE_CONVERTED_RESIDUES or 'empty_output_struc' not in batch:
-    return batch
-  raw_s = batch['empty_output_struc']
-  s = raw_s.item() if getattr(raw_s, 'ndim', None) == 0 else raw_s
-  chain_by_key = dict(zip(s._chains.key, s._chains.id))
-  res_is_mse = np.array([
-      (str(chain_by_key[ck]), int(rid)) in MSE_CONVERTED_RESIDUES and str(rn) == 'MET'
-      for ck, rid, rn in zip(s._residues.chain_key, s._residues.id, s._residues.name, strict=True)
-  ], dtype=bool)
-  if not res_is_mse.any():
-    return batch
-  new_res_name = np.where(res_is_mse, 'MSE', s._residues.name)
-  atom_is_sd = np.array([
-      (str(cid), int(rid)) in MSE_CONVERTED_RESIDUES and str(an) == 'SD'
-      for cid, rid, an in zip(s.chain_id, s.res_id, s.atom_name, strict=True)
-  ], dtype=bool)
-  new_atom_name = np.where(atom_is_sd, 'SE', s.atom_name)
-  new_atom_elem = np.where(atom_is_sd, 'SE', s.atom_element)
-  s = s.copy_and_update_residues(res_name=new_res_name).copy_and_update_atoms(
-      atom_name=new_atom_name, atom_element=new_atom_elem,
-  )
-  batch['empty_output_struc'] = np.array(s, dtype=object) if getattr(raw_s, 'ndim', None) == 0 else s
-  return batch
 
 
 def _largest_modified_residue(fold_input):
@@ -2736,8 +2706,6 @@ def prepare_input(fold_input, spec, *, ccd=None):
   )
   _check_input_conditioning(fold_input, spec)
   knobs = spec.featurise
-  global MSE_CONVERTED_RESIDUES
-  MSE_CONVERTED_RESIDUES = frozenset()
   if knobs.get('mse_to_met'):
     fold_input = _mse_to_met(fold_input)
   from alphafold3.model import features as af3_features
@@ -3213,8 +3181,6 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
       # the structural-token layout has its own atom windows, and it is the one
       # the diffusion runs on -- both need the convention.
       _padded_key_window(batch, prefix='struct/')
-  if knobs.get('mse_to_met'):
-    _restore_mse_output_struc(batch)
   return batch
 
 
