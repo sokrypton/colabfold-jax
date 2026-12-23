@@ -628,12 +628,19 @@ def test_rf3_unsanitisable_components_keep_native_centres() -> None:
   # P6Q: a boron cluster RDKit will not sanitise, and no metal in it. FDC: a hydroxyl oxygen bonded to iron (valence
   # 3), no ideal coordinates (the model ones stand in), and five C-H carbons whose model geometry is near planar --
   # colabfold-cpp reads a hand only where the signed volume of the first three written neighbours exceeds 0.1, so
-  # they are not centres there, while O3 and O4 (bonded to both irons) are. FUT: a three-coordinate arsenic.
+  # they are not centres there, while O3 and O4 (bonded to both irons) are. FUT: a three-coordinate arsenic. FUT
+  # entered the CCD on 2026-04-20, after the snapshot CI reads, so its entry (modified 2026-09-16) is carried here.
+  import gzip
+  from pathlib import Path
+  from alphafold3.constants.decoded_ccd import get_ccd
   from alphafold3.model.pipeline import chiral_features
 
   assert [c[0] for c in chiral_features._component_centres('P6Q')] == ['B11', 'B5', 'B9', 'B8', 'B3']
   assert [c[0] for c in chiral_features._component_centres('FDC')] == ['O3', 'O4', 'C3', 'C9']
-  assert [c[0] for c in chiral_features._component_centres('FUT')] == ['C6', 'C7', "C3'", 'AS1']
+  path = Path(__file__).parents[2] / 'common/test_data/stereo/FUT-2026-09-16.cif.gz'
+  with gzip.open(path, 'rt') as handle:
+    fut = get_ccd(user_ccd=handle.read()).get('FUT')
+  assert [c[0] for c in chiral_features._cif_centres(fut)] == ['C6', 'C7', "C3'", 'AS1']
 
 
 def test_rf3_four_neighbour_centre_rows_sorted_as_native() -> None:
