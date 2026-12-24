@@ -36,6 +36,7 @@ from atomworks.io.utils.io_utils import read_any
 from biotite.structure import AtomArray, BondList, BondType, get_all_residue_positions
 from biotite.structure.io.pdbx import BinaryCIFBlock, CIFBlock
 from rdkit import Chem
+from rdkit.Chem import rdCIPLabeler
 
 _BOND_TYPES = ('covale', 'disulf', 'metalc')
 _CHAIN_REFERENCES = ('msa_paths_by_chain_id', 'template_hits_by_chain_id')
@@ -292,6 +293,36 @@ def atom_array_to_rdkit_with_dative(
   return mol
 
 
+def cip_labels(mol: Chem.Mol) -> tuple[dict[int, str], dict[int, str]]:
+  """CIP labels of a molecule whose stereo is assigned, by atom and by bond index.
+
+  RDKit's legacy ranking (what AssignStereochemistryFrom3D leaves in _CIPCode)
+  is an approximation: SAM's sulfonium SD, three neighbours and a lone pair,
+  comes out R from the wwPDB ideal coordinates where the dictionary and the
+  full CIP rules say S. The new labeler ranks the lone pair lowest, as the CIP
+  rules do. Pseudoasymmetric r/s are reported as R/S, the dictionary's
+  vocabulary and what the legacy ranking gave.
+  """
+  for atom in mol.GetAtoms():
+    atom.ClearProp("_CIPCode")
+  for bond in mol.GetBonds():
+    bond.ClearProp("_CIPCode")
+  rdCIPLabeler.AssignCIPLabels(mol)
+  atoms = {
+    atom.GetIdx(): atom.GetProp("_CIPCode").upper()
+    for atom in mol.GetAtoms()
+    if atom.HasProp("_CIPCode") and atom.GetChiralTag() in (
+      Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+    )
+  }
+  bonds = {
+    bond.GetIdx(): bond.GetProp("_CIPCode").upper()
+    for bond in mol.GetBonds()
+    if bond.GetStereo() != Chem.BondStereo.STEREONONE and bond.HasProp("_CIPCode")
+  }
+  return atoms, bonds
+
+
 def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | None:
   """Read named-atom reference stereochemistry, or None when no coordinates were supplied."""
   if array.bonds is None or not len(array.bonds.as_array()):
@@ -311,24 +342,14 @@ def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | 
   conformer.SetPositions(np.asarray(array.coord, dtype=np.float64))
   mol.AddConformer(conformer)
   Chem.AssignStereochemistryFrom3D(mol)
-  result = {
-    ("atom", str(array.atom_name[atom.GetIdx()])): atom.GetProp("_CIPCode")
-    for atom in mol.GetAtoms()
-    # RDKit can attach incidental R/S properties to square-planar metal centers.
-    if atom.HasProp("_CIPCode") and atom.GetChiralTag() in (
-      Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW
-    )
-  }
-  result.update(
-    {
-      (
-        "bond",
-        *sorted((str(array.atom_name[bond.GetBeginAtomIdx()]), str(array.atom_name[bond.GetEndAtomIdx()]))),
-      ): str(bond.GetStereo()).removeprefix("STEREO")
-      for bond in mol.GetBonds()
-      if bond.GetStereo() != Chem.BondStereo.STEREONONE
-    }
-  )
+  # (cip_labels keeps tetrahedral centers only: RDKit can attach incidental
+  # R/S properties to square-planar metal centers.)
+  atom_labels, bond_labels = cip_labels(mol)
+  result = {("atom", str(array.atom_name[index])): label for index, label in atom_labels.items()}
+  for index, label in bond_labels.items():
+    bond = mol.GetBondWithIdx(index)
+    names = (str(array.atom_name[bond.GetBeginAtomIdx()]), str(array.atom_name[bond.GetEndAtomIdx()]))
+    result[("bond", *sorted(names))] = label
   if centers is not None:
     expected = {("atom", str(array.atom_name[index])) for index in centers}
     assigned = {atom.GetIdx() for atom in mol.GetAtoms() if atom.HasProp("_CIPCode")}

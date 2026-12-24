@@ -348,3 +348,68 @@ def test_missing_reference_stereo_requires_exact_catalogue(tmp_path, code, chang
     for field in ('coord', 'charge', 'atom_name', 'element'):
       np.testing.assert_array_equal(getattr(entry, field), getattr(original, field))
     np.testing.assert_array_equal(entry.bonds.as_array(), original.bonds.as_array())
+
+
+# The wwPDB dictionary's labels at a lone pair: SAM's sulfonium SD (three
+# neighbours) and benzamidine's imine C=N1 (one substituent on N1). RDKit's
+# legacy ranking gave SD R from the ideal coordinates; the full CIP rules, with
+# the lone pair lowest, give the dictionary's S.
+_LONE_PAIR_LABELS = {
+    'SAM': {('atom', 'SD'): 'S'},
+    'BEN': {('bond', 'C', 'N1'): 'E'},
+}
+_SAM_DECLARED = {'CA': 'S', 'SD': 'S', "C4'": 'S', "C3'": 'S', "C2'": 'R', "C1'": 'R'}
+
+
+@pytest.mark.parametrize('code', sorted(_LONE_PAIR_LABELS))
+def test_lone_pair_stereo_matches_the_dictionary(code):
+  labels = component_stereochemistry(get_ccd_component_from_biotite(code))
+  for key, value in _LONE_PAIR_LABELS[code].items():
+    assert labels[key] == value
+
+
+def _deposited(tmp_path, code, swap=None):
+  """A ligand as RCSB deposits it: chem_comp rows with labels, no ideal coordinates."""
+  reference = get_ccd_component_from_biotite(code)
+  observed = reference[~np.isin(reference.element, ('H', 'D'))].copy()
+  observed.res_id[:] = 1
+  observed.chain_id[:] = 'A'
+  observed.hetero[:] = True
+  observed.set_annotation('chain_type', np.full(len(observed), int(ChainType.NON_POLYMER)))
+  path = tmp_path / f'{code}.cif'
+  atom_array_to_file(observed, path, config=CIFWriteConfig(
+      include_entity_categories=True, warn_on_ccd_without_registry=False))
+  cif = CIFFile.read(path)
+  flip = {'R': 'S', 'S': 'R', 'E': 'Z', 'Z': 'E'}
+  atoms = cif.block['chem_comp_atom']
+  names = atoms['atom_id'].as_array(str)
+  declared = _SAM_DECLARED if code == 'SAM' else {}
+  cif.block['chem_comp_atom'] = CIFCategory({
+      **{key: atoms[key].as_array(str) for key in ('comp_id', 'atom_id', 'type_symbol', 'pdbx_aromatic_flag')},
+      'pdbx_stereo_config': [flip[declared[name]] if name == swap else declared.get(name, 'N') for name in names]})
+  bonds = cif.block['chem_comp_bond']
+  pairs = [tuple(sorted(pair)) for pair in zip(
+      bonds['atom_id_1'].as_array(str), bonds['atom_id_2'].as_array(str), strict=True)]
+  declared = {('C', 'N1'): 'E'} if code == 'BEN' else {}
+  bonds['pdbx_stereo_config'] = [flip[declared[pair]] if pair == swap else declared.get(pair, 'N') for pair in pairs]
+  cif.write(path)
+  return path
+
+
+@pytest.mark.parametrize('code,swap', [('SAM', 'SD'), ('BEN', ('C', 'N1'))])
+def test_deposited_lone_pair_stereo_converts_and_its_opposite_refuses(tmp_path, code, swap):
+  # 1VID (SAM) was refused; the opposite label at the same atom still is.
+  assert annotated_cif_to_input(_deposited(tmp_path, code), rng_seeds=(1,)).ligands
+  with pytest.raises(ValueError, match=f'Cannot validate {code} declared stereochemistry'):
+    annotated_cif_to_input(_deposited(tmp_path, code, swap=swap), rng_seeds=(1,))
+
+
+@pytest.mark.parametrize('code', sorted(_LONE_PAIR_LABELS))
+def test_authored_lone_pair_reference_converts_and_its_opposite_refuses(tmp_path, code):
+  path, expected = _custom(tmp_path, code=code)
+  for key, value in _LONE_PAIR_LABELS[code].items():
+    assert expected[key] == value
+  assert annotated_cif_to_input(path, rng_seeds=(1,)).ligands
+  path, _ = _custom(tmp_path, code=code, contradict=True)
+  with pytest.raises(ValueError, match='declared stereochemistry conflicts'):
+    read_annotated_structure(path)
