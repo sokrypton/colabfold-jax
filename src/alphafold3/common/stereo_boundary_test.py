@@ -422,3 +422,26 @@ def test_phosphate_labels_are_not_enforced(tmp_path, caplog, swap):
   with pytest.raises(ValueError, match='Cannot validate G1G declared stereochemistry'):
     annotated_cif_to_input(_deposited(tmp_path, 'G1G', swap=(*swap, 'C42')), rng_seeds=(1,))
 
+
+def test_known_rdkit_labeler_defect_v0a():
+  # RDKit's new CIP labeler gives Z at V0A's C24=C25, where the dictionary's E
+  # is correct (hand ranking and Indigo). It needs a pyrroledione ring holding
+  # a C=N; the minimal reproduction is below. This records the defect: when
+  # RDKit fixes it this test fails, and the expectation should become 'E'.
+  from rdkit import Chem
+  from rdkit.Chem import rdCIPLabeler
+  mol = Chem.MolFromSmiles('C/C(O)=C1/C(=O)C=NC1=O')
+  rdCIPLabeler.AssignCIPLabels(mol)
+  bond = mol.GetBondBetweenAtoms(1, 3)
+  assert bond.GetProp('_CIPCode') == 'Z'  # (the correct label is E)
+
+
+@pytest.mark.parametrize('code', sorted(_LONE_PAIR_LABELS))
+def test_authored_lone_pair_reference_converts_and_its_opposite_refuses(tmp_path, code):
+  path, expected = _custom(tmp_path, code=code)
+  for key, value in _LONE_PAIR_LABELS[code].items():
+    assert expected[key] == value
+  assert annotated_cif_to_input(path, rng_seeds=(1,)).ligands
+  path, _ = _custom(tmp_path, code=code, contradict=True)
+  with pytest.raises(ValueError, match='declared stereochemistry conflicts'):
+    read_annotated_structure(path)
