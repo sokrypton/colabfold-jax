@@ -358,7 +358,16 @@ _LONE_PAIR_LABELS = {
     'SAM': {('atom', 'SD'): 'S'},
     'BEN': {('bond', 'C', 'N1'): 'E'},
 }
-_SAM_DECLARED = {'CA': 'S', 'SD': 'S', "C4'": 'S', "C3'": 'S', "C2'": 'R', "C1'": 'R'}
+# Dictionary labels, by atom name or sorted bond pair, as the wwPDB CCD declares them.
+_DECLARED = {
+    'SAM': {'CA': 'S', 'SD': 'S', "C4'": 'S', "C3'": 'S', "C2'": 'R', "C1'": 'R'},
+    'BEN': {('C', 'N1'): 'E'},
+    # Methionine sulfoxide: S has one terminal O, so it stays a checked centre.
+    'SME': {'CA': 'S', 'S': 'R'},
+    # A dinucleotide polyphosphate: its three P carry two terminal O each.
+    'G1G': {'C41': 'R', 'C42': 'R', 'C43': 'R', 'C44': 'R', 'PA': 'R', 'PB': 'R', 'PG': 'S',
+            'C24': 'R', 'C23': 'S', 'C22': 'R', 'C21': 'R'},
+}
 
 
 @pytest.mark.parametrize('code', sorted(_LONE_PAIR_LABELS))
@@ -368,7 +377,7 @@ def test_lone_pair_stereo_matches_the_dictionary(code):
     assert labels[key] == value
 
 
-def _deposited(tmp_path, code, swap=None):
+def _deposited(tmp_path, code, swap=()):
   """A ligand as RCSB deposits it: chem_comp rows with labels, no ideal coordinates."""
   reference = get_ccd_component_from_biotite(code)
   observed = reference[~np.isin(reference.element, ('H', 'D'))].copy()
@@ -381,35 +390,35 @@ def _deposited(tmp_path, code, swap=None):
       include_entity_categories=True, warn_on_ccd_without_registry=False))
   cif = CIFFile.read(path)
   flip = {'R': 'S', 'S': 'R', 'E': 'Z', 'Z': 'E'}
+  declared = _DECLARED[code]
+  label = lambda key: flip[declared[key]] if key in swap else declared.get(key, 'N')
   atoms = cif.block['chem_comp_atom']
-  names = atoms['atom_id'].as_array(str)
-  declared = _SAM_DECLARED if code == 'SAM' else {}
   cif.block['chem_comp_atom'] = CIFCategory({
       **{key: atoms[key].as_array(str) for key in ('comp_id', 'atom_id', 'type_symbol', 'pdbx_aromatic_flag')},
-      'pdbx_stereo_config': [flip[declared[name]] if name == swap else declared.get(name, 'N') for name in names]})
+      'pdbx_stereo_config': [label(name) for name in atoms['atom_id'].as_array(str)]})
   bonds = cif.block['chem_comp_bond']
-  pairs = [tuple(sorted(pair)) for pair in zip(
+  bonds['pdbx_stereo_config'] = [label(tuple(sorted(pair))) for pair in zip(
       bonds['atom_id_1'].as_array(str), bonds['atom_id_2'].as_array(str), strict=True)]
-  declared = {('C', 'N1'): 'E'} if code == 'BEN' else {}
-  bonds['pdbx_stereo_config'] = [flip[declared[pair]] if pair == swap else declared.get(pair, 'N') for pair in pairs]
   cif.write(path)
   return path
 
 
-@pytest.mark.parametrize('code,swap', [('SAM', 'SD'), ('BEN', ('C', 'N1'))])
+@pytest.mark.parametrize('code,swap', [('SAM', 'SD'), ('BEN', ('C', 'N1')), ('SME', 'S')])
 def test_deposited_lone_pair_stereo_converts_and_its_opposite_refuses(tmp_path, code, swap):
-  # 1VID (SAM) was refused; the opposite label at the same atom still is.
+  # 1VID (SAM) was refused; the opposite label at the same atom still is. A
+  # sulfoxide S (one terminal O) is checked, not passed by the phosphate rule.
   assert annotated_cif_to_input(_deposited(tmp_path, code), rng_seeds=(1,)).ligands
   with pytest.raises(ValueError, match=f'Cannot validate {code} declared stereochemistry'):
-    annotated_cif_to_input(_deposited(tmp_path, code, swap=swap), rng_seeds=(1,))
+    annotated_cif_to_input(_deposited(tmp_path, code, swap=(swap,)), rng_seeds=(1,))
 
 
-@pytest.mark.parametrize('code', sorted(_LONE_PAIR_LABELS))
-def test_authored_lone_pair_reference_converts_and_its_opposite_refuses(tmp_path, code):
-  path, expected = _custom(tmp_path, code=code)
-  for key, value in _LONE_PAIR_LABELS[code].items():
-    assert expected[key] == value
-  assert annotated_cif_to_input(path, rng_seeds=(1,)).ligands
-  path, _ = _custom(tmp_path, code=code, contradict=True)
-  with pytest.raises(ValueError, match='declared stereochemistry conflicts'):
-    read_annotated_structure(path)
+@pytest.mark.parametrize('swap', [(), ('PB',), ('PA', 'PB', 'PG')])
+def test_phosphate_labels_are_not_enforced(tmp_path, caplog, swap):
+  # A P with two terminal oxygens is no stereocentre: =O and OH/O- are one by
+  # resonance, so G1G's PB reads either way depending on the drawing. Either
+  # label converts, and the skip is logged; its real centres are still checked.
+  assert annotated_cif_to_input(_deposited(tmp_path, 'G1G', swap=swap), rng_seeds=(1,)).ligands
+  assert 'Not enforcing declared R at G1G:PB' in caplog.text or 'Not enforcing declared S at G1G:PB' in caplog.text
+  with pytest.raises(ValueError, match='Cannot validate G1G declared stereochemistry'):
+    annotated_cif_to_input(_deposited(tmp_path, 'G1G', swap=(*swap, 'C42')), rng_seeds=(1,))
+

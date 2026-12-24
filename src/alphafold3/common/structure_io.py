@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 import io
+import logging
 from pathlib import Path
 
 from alphafold3.common import ccd_coordination
@@ -358,6 +359,38 @@ def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | 
   return result
 
 
+def _enforceable_stereo(
+  component: AtomArray, code: str, declared: dict[tuple[str, ...], str] | None
+) -> dict[tuple[str, ...], str] | None:
+  """Drop declared R/S at a P, S or As carrying two or more terminal oxygens.
+
+  Such a centre (a phosphate or phosphodiester P, a sulfate S) is not a
+  stereocentre: its terminal oxygens, =O and OH/O-, are one by resonance and
+  proton exchange, so its label depends on how the structure was drawn (G1G
+  PB, GTA P2). A sulfoxide S (one terminal O) and a sulfonium are still checked.
+  """
+  if not declared or component.bonds is None:
+    return declared
+  heavy = ~np.isin(np.char.upper(component.element.astype(str)), ('H', 'D', 'T'))
+  index = {str(name): i for i, name in enumerate(component.atom_name)}
+  kept = {}
+  for key, value in declared.items():
+    center = index.get(key[1]) if key[0] == 'atom' else None
+    if center is not None and str(component.element[center]).upper() in ('P', 'S', 'AS'):
+      terminal = 0
+      for neighbor in component.bonds.get_bonds(center)[0]:
+        if str(component.element[neighbor]).upper() != 'O':
+          continue
+        if sum(1 for other in component.bonds.get_bonds(neighbor)[0] if heavy[other]) == 1:
+          terminal += 1
+      if terminal >= 2:
+        logging.warning('Not enforcing declared %s at %s:%s: two terminal oxygens make it no stereocentre',
+                        value, code, key[1])
+        continue
+    kept[key] = value
+  return kept
+
+
 def _matches_catalogue(
   array: AtomArray,
   code: str,
@@ -513,7 +546,8 @@ def _validate_structure_chemistry(array, block, charges):
   for code, component in ccd_entries.items():
     if code not in codes:
       continue
-    if declared_stereo := ccd_stereochemistry.get(code):
+    declared_stereo = _enforceable_stereo(component, code, ccd_stereochemistry.get(code))
+    if declared_stereo:
       reference_stereo = component_stereochemistry(component)
       if reference_stereo is None:
         # Absent charges use the existing catalogue fallback; explicit unknowns
@@ -538,7 +572,7 @@ def _validate_structure_chemistry(array, block, charges):
     if not _matches_catalogue(
       component,
       code,
-      declared_stereo=ccd_stereochemistry.get(code),
+      declared_stereo=declared_stereo,
     ):
       raise ValueError(
         f"{code} has authored chemistry that differs from the supported CCD definition"
