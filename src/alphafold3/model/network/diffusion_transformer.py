@@ -20,7 +20,6 @@
 """Diffusion transformer model."""
 
 from collections.abc import Sequence
-import os
 
 from absl import logging
 from alphafold3.common import base_config
