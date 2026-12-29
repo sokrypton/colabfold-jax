@@ -3343,29 +3343,19 @@ def _of3_paired_query_row(batch, fold_input):
   paired = [grp for c in fold_input.chains if _has_alignment(getattr(c, 'paired_msa', None))
             and (grp := asym_of.get(str(c.id))) is not None]
   unpaired_tok = ~np.isin(asym, paired)
-  # Preserve the final row when the MSA table is completely full instead of
-  # silently dropping a live alignment row.
-  full = ('msa_mask' in batch
-          and np.asarray(batch['msa_mask']).shape[0] > 0
-          and bool(np.asarray(batch['msa_mask'])[-1].any()))
+  # The table keeps its depth, so the last row goes: OpenFold3 caps its whole MSA at max_rows (16384) rows, query
+  # and paired block included, truncating the main block to fit (sample_processing/msa.py create_main), and AF3's
+  # table is that same 16384 deep -- a full table loses its last main row on both sides.
   for k in ('msa', 'msa_mask', 'deletion_matrix'):
     if k not in batch:
       continue
     v = np.asarray(batch[k])
-    if v.shape[0] == 0:
-      continue
     row = v[:1].copy()
     if k == 'msa':
       row[0, unpaired_tok] = gap
     elif k == 'deletion_matrix':
       row[0, unpaired_tok] = 0
-    tail = v[1:] if full else v[1:-1]
-    batch[k] = np.concatenate([v[:1], row, tail], 0)
-  if 'num_alignments' in batch and 'msa_mask' in batch:
-    batch['num_alignments'] = np.asarray(
-        int(np.asarray(batch['msa_mask']).any(-1).sum()),
-        dtype=np.asarray(batch['num_alignments']).dtype,
-    )
+    batch[k] = np.concatenate([v[:1], row, v[1:-1]], 0)
 
 
 def _modified_restype_protein_letter(batch, fold_input, rebuild_profile=True):
