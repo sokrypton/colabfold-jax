@@ -176,6 +176,45 @@ Where it differs from the BioEmu2 CLI:
 - Multi-step propagation is refused under `edm_fk`/`edm_fkc`, as BioEmu2
   refuses it; an empty potentials YAML is refused rather than run unsteered.
 
+### OFold — its own trunk and denoiser, mixture of experts
+
+| `--model` | model | weights |
+|---|---|---|
+| `ofold` | [OFold](https://github.com/OTeam-AI4S/OFold) `ofold-high` (OTeam-AI4S) | AGPL-3.0 |
+
+**Licence.** OFold's code and weights are released under the GNU Affero General
+Public License v3.0 (AGPL-3.0); OTeam treat the weights as object code. The
+converted weights are redistributed with the OFold authors' permission, without
+the training data their licence FAQ would otherwise require, as
+`ofold/ofold.bin.zst` (float32, 9.1 GB), `ofold.fp16.bin.zst` (4.5 GB) and
+`ofold.int8.bin.zst` (2.4 GB) in
+[sokrypton/af3-any-model](https://huggingface.co/sokrypton/af3-any-model/tree/main/ofold),
+with OFold's licence and licence FAQ beside them. `--model ofold` downloads the
+float32 blob like any other model; `converters/ofold.py` rebuilds it from
+OTeam's safetensors ([oteam/ofold-high](https://huggingface.co/oteam/ofold-high)).
+
+An AF3-style all-atom model whose modules are all its own: 32 Pairformer blocks
+over a 384-wide single and a 512-wide pair, each transition a mixture of experts
+(64 routed experts, top 7, plus one shared expert, routed per modality), a
+row-gated MSA stack, a template embedder, 10 trunk passes, and a 200-step
+diffusion module whose 24-block token refiner loops twice above sigma 16. It
+runs as its own network (`network/ofold.py`) on its own features
+(`pipeline/ofold_features.py`, OFold's processor transcribed, built from the
+same input JSON), and shares the sampler (OFold's Euler EDM step is AF3's) and
+the output path, confidence included. Parity against PyTorch OFold is in
+[docs/parity_log.md](docs/parity_log.md).
+
+Where it differs from `ofold pred`:
+
+- Only the default path. Training-free guidance (`tfg_guidance`, the chemical
+  potentials) and the High-Constraint model's interaction conditioning
+  (`SITE`/`CONTACT`) are not ported; nothing guides sampling.
+- Chemical components come from AF3's bundled CCD (or `userCCD`). A component
+  with neither ideal nor model coordinates, and a SMILES ligand, are refused
+  rather than embedded with RDKit.
+- MSA row subsampling (a random depth, then a random subset, each trunk pass)
+  draws from JAX's generator: OFold's distribution, not its stream.
+
 ### AlphaFold 2 — a sibling network, not the AF3 graph
 
 | `--model` | model | weights |

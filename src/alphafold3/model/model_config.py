@@ -79,6 +79,12 @@ MODELS = (
     # (pipeline/bioemu2_features.py) and shares only the sampler and the
     # output path. None of the per-model tuples in this file apply to it.
     'bioemu2',
+    # OFold (OTeam-AI4S, AGPL-3.0): an AF3-style model whose every module is its
+    # own (32 mixture-of-experts pairformer blocks over a 512-wide pair, a
+    # row-gated MSA stack, a looped token refiner), so it runs network/ofold.py
+    # on pipeline/ofold_features.py the way BioEmu2 does, sharing the sampler
+    # and the output path. None of the per-model tuples in this file apply.
+    'ofold',
     # HelixFold3 (Baidu PaddleHelix, 2025-07-14 weights): an AF3 reproduction on
     # this graph. Protenix-like trunk with biased triangle and OPM projections,
     # stock-AF3 diffusion with sequence-index RoPE, and a confidence head that
@@ -345,7 +351,12 @@ FP32_TRUNK_SINGLE = ('mol1',)
 # autocast for its confidence head (skip_amp.confidence_head) at <= 2560 tokens
 # and leaves it bfloat16 above, to save memory (update_inference_configs). With
 # FP32_TRUNK_SINGLE alone our bf16 random-sequence pLDDT sat ~2 below fp32.
-FP32_CONFIDENCE_HEAD = {'mol1': 2560}
+# OpenDDE (v1.1.0 and 2.0.0, global_config.model 'opendde') does the same:
+# runner/inference.py update_inference_configs sets skip_amp.confidence_head at
+# N_token <= 2560 (the residue tokens, before structural expansion) and lets it
+# run under the bf16 autocast above. Its structural-token expander and refiner
+# have no such switch and run under the autocast at every size.
+FP32_CONFIDENCE_HEAD = {'mol1': 2560, 'opendde': 2560}
 
 
 # Models whose forward graph follows OpenFold3's conventions rather than stock
@@ -1131,6 +1142,9 @@ BF16_TRI_ATT_PAIR_BIAS = ('helixfold3',)
 # Whose target_feat carries HelixFold3's DNA unknown as two extra trailing
 # columns (model.hf3_dn_columns): 449 wide, not 447.
 HF3_DN_CLASS = ('helixfold3',)
+# Protenix and both OpenDDE releases use these channels for class 30 (DN).
+PROTENIX_DN_CLASS = PROTENIX_FAMILY + ('opendde',)
+TARGET_DN_CLASS = HF3_DN_CLASS + PROTENIX_DN_CLASS
 
 # gamma_0 forced to 0 above this many tokens (HelixFold3 diffusion.py:241).
 SAMPLER_GAMMA_TOKEN_CUTOFF = {'helixfold3': 1400}

@@ -19,7 +19,7 @@
 
 """Data-side of the input features processing."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import copy
 import dataclasses
 import datetime
@@ -507,8 +507,17 @@ class MSA:
       max_paired_sequence_per_species: int,
       resolve_msa_overlaps: bool = True,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
+      msa_pairing_chain_ids: Collection[str] | None = None,
+      pair_homomer_msa: bool = False,
   ) -> Self:
-    """Compute the msa features."""
+    """Compute the msa features.
+
+    msa_pairing_chain_ids: the protein chains whose sequences decide whether
+    the MSA is paired (all of them when None).
+    pair_homomer_msa: pair whenever there is more than one such chain, copies
+    of one sequence included (esm keys rows across every chain); AF3 pairs only
+    distinct sequences.
+    """
     seen_entities = {}
 
     substruct = atom_layout.make_structure(
@@ -518,8 +527,10 @@ class MSA:
     )
     prot = substruct.filter_to_entity_type(protein=True)
     query_sequences = substruct.chain_single_letter_sequence() | (query_sequence_by_chain_id or {})
-    num_unique_chains = len({query_sequences[c] for c in prot.chain_single_letter_sequence()})
-    need_msa_pairing = num_unique_chains > 1
+    pairing_chains = [c for c in prot.chain_single_letter_sequence()
+                      if msa_pairing_chain_ids is None or c in msa_pairing_chain_ids]
+    num_unique_chains = len({query_sequences[c] for c in pairing_chains})
+    need_msa_pairing = (len(pairing_chains) if pair_homomer_msa else num_unique_chains) > 1
 
     np_chains_list = []
     nonempty_chain_ids = set(all_tokens.chain_id)
@@ -1897,7 +1908,7 @@ def random_augmentation(
 
 def _get_reference_positions_from_ccd_cif(
     ccd_cif: cif_dict.CifDict,
-    ref_max_modified_date: datetime.date,
+    ref_max_modified_date: datetime.date | None,
     logging_name: str,
 ) -> np.ndarray:
   """Creates reference positions from a CCD mmcif data block."""
@@ -1920,7 +1931,11 @@ def _get_reference_positions_from_ccd_cif(
         for date in ccd_cif['_chem_comp.pdbx_modified_date']
     ]
     max_modified_date = max(modified_dates)
-    if max_modified_date < ref_max_modified_date:
+    # No cutoff (every entry point but run_alphafold.py, which passes
+    # max_template_date) means the model coordinates are always allowed, as
+    # colabfold-cpp's ccd.h takes them; comparing with None raised TypeError.
+    if (ref_max_modified_date is None
+        or max_modified_date < ref_max_modified_date):
       atom_x = ccd_cif['_chem_comp_atom.model_Cartn_x']
       atom_y = ccd_cif['_chem_comp_atom.model_Cartn_y']
       atom_z = ccd_cif['_chem_comp_atom.model_Cartn_z']
@@ -1982,8 +1997,9 @@ def get_reference(
     chemical_components_data: struc_chem_comps.ChemicalComponentsData,
     ccd: chemical_components.Ccd,
     random_state: np.random.RandomState,
-    ref_max_modified_date: datetime.date,
+    ref_max_modified_date: datetime.date | None,
     conformer_max_iterations: int | None,
+    augment_ref_pos: bool = True,
 ) -> tuple[dict[str, Any], Any, Any]:
   """Reference structure for residue from CCD or SMILES.
 
@@ -2050,7 +2066,8 @@ def get_reference(
     )
 
   # Augment reference positions.
-  pos = random_augmentation(pos, random_state)  # pyrefly: ignore[bad-argument-type]
+  if augment_ref_pos:
+    pos = random_augmentation(pos, random_state)  # pyrefly: ignore[bad-argument-type]
 
   # Extract atom and bond information from CCD cif.
   from_atom = ccd_cif.get('_chem_comp_bond.atom_id_1', None)
@@ -2103,12 +2120,13 @@ class Chirals:
 
 
 def _prefetch_conformers(layout, ccd, chemical_components_data, random_state,
-                         conformer_max_iterations):
+                         conformer_max_iterations, augment_ref_pos=True):
   """Embeds every residue's conformer on threads before the serial loop asks for it.
 
-  The loop draws, per residue, a conformer seed (when a molecule exists) and then
-  the augmentation's rotation and translation; replaying those draws on a copy of
-  the random state gives each seed. A seed replayed wrongly only misses the cache.
+  The loop draws, per residue, a conformer seed (when a molecule exists) and then,
+  when augment_ref_pos, the augmentation's rotation and translation; replaying
+  those draws on a copy of the random state gives each seed. A seed replayed
+  wrongly only misses the cache, so the flag must be get_reference's.
   """
   state = copy.deepcopy(random_state)
   mols, jobs, seen = {}, [], set()
@@ -2124,8 +2142,9 @@ def _prefetch_conformers(layout, ccd, chemical_components_data, random_state,
       if mols[res_name] is not None:
         seed = int(state.randint(1, 1 << 31))
         jobs.append((Chem.Mol(mols[res_name]), seed, conformer_max_iterations, res_name))
-      state.normal(size=(2, 3))
-      state.normal(size=(3,))
+      if augment_ref_pos:
+        state.normal(size=(2, 3))
+        state.normal(size=(3,))
   except ValueError:
     pass  # get_reference raises the same, and the embeds collected so far still hold
   if len(jobs) > 1:
@@ -2160,6 +2179,7 @@ class RefStructure:
       ref_max_modified_date: datetime.date,
       conformer_max_iterations: int | None,
       ligand_ligand_bonds: atom_layout.AtomLayout | None = None,
+      augment_ref_pos: bool = True,
   ) -> tuple[Self, Any]:
     """Reference structure information for each residue."""
 
@@ -2179,7 +2199,8 @@ class RefStructure:
     res_ids_all = []
 
     _prefetch_conformers(all_token_atoms_layout, ccd, chemical_components_data,
-                         random_state, conformer_max_iterations)
+                         random_state, conformer_max_iterations,
+                         augment_ref_pos=augment_ref_pos)
     # Cache reference conformations for each residue.
     conformations = {}
     ref_space_uids = {}
@@ -2200,6 +2221,7 @@ class RefStructure:
               random_state=random_state,
               ref_max_modified_date=ref_max_modified_date,
               conformer_max_iterations=conformer_max_iterations,
+              augment_ref_pos=augment_ref_pos,
           )
           conformations[(chain_id, res_id)] = conf
 
@@ -2448,8 +2470,16 @@ class AtomCrossAtt:
       elif flat_to_key_gathers[row, -1] > num_atoms - 1:
         overflow = flat_to_key_gathers[row, -1] - (num_atoms - 1)
         flat_to_key_gathers[row, :] -= overflow
-    # Create the keys layout.
-    keys_layout = padded_flat_layout[flat_to_key_gathers]
+    # Create the keys layout. A job padded to fewer atoms than one key subset
+    # (buckets=None: a dipeptide pads to 64, a lone ion to 32) still gathers a
+    # whole key subset, so the keys read from a layout padded to that subset;
+    # the extra slots are empty atoms and are masked like any padding.
+    keys_flat_layout = (
+        padded_flat_layout
+        if padding_shapes.num_atoms >= keys_subset_size
+        else flat_layout.copy_and_pad_to((keys_subset_size,))
+    )
+    keys_layout = keys_flat_layout[flat_to_key_gathers]
 
     # Create gather indices for conversion between token atoms layout,
     # queries layout and keys layout.

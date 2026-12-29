@@ -21,6 +21,7 @@ from alphafold3.common import folding_input, input_controls
 from alphafold3.common.structure_io import AnnotatedStructure as AnnotatedStructure
 from alphafold3.common.structure_io import (
     atom_array_to_rdkit_with_dative,
+    cip_labels,
     component_stereochemistry,
     read_annotated_structure,
 )
@@ -903,13 +904,13 @@ def _build_user_ccd_string(
                     encoded = rdkit_utils.mol_from_ccd_cif(
                         cif_dict.from_string(CIFFile({name: block}).serialize()))
                     by_name = {atom.GetProp("atom_name"): atom for atom in encoded.GetAtoms()}
+                    atom_labels, bond_labels = cip_labels(encoded)
                     for key, value in expected.items():
                         if key[0] == "atom":
-                            atom = by_name[key[1]]
-                            actual = atom.GetProp("_CIPCode") if atom.HasProp("_CIPCode") else None
+                            actual = atom_labels.get(by_name[key[1]].GetIdx())
                         else:
                             bond = encoded.GetBondBetweenAtoms(by_name[key[1]].GetIdx(), by_name[key[2]].GetIdx())
-                            actual = str(bond.GetStereo()).removeprefix("STEREO")
+                            actual = bond_labels.get(bond.GetIdx())
                         if actual != value:
                             raise ValueError(
                                 f"Cannot preserve authored CCD stereochemistry for {parent}:{key[1:]} "
@@ -1123,12 +1124,13 @@ def _template_targets(atoms: AtomArray, block: CIFBlock) -> np.ndarray:
         category = block.get(name)
         if category is None:
             return result
-        indices = category['idx0'].as_array(int)
+        indices = category['idx0'].as_array(int, masked_value=-1)
         if (block['atom_site'].row_count != len(atoms) or (indices < 0).any()
                 or (indices >= len(atoms)).any() or len(np.unique(indices)) != len(indices)):
             raise ValueError('Ambiguous atom indices in coordinate annotation')
-        result[indices] = (np.column_stack([category[f'val{i}'].as_array(dtype) for i in range(width)])
-                           if width > 1 else category['val'].as_array(dtype))
+        result[indices] = (np.column_stack([
+            category[f'val{i}'].as_array(dtype, masked_value=np.nan) for i in range(width)])
+                           if width > 1 else category['val'].as_array(dtype, masked_value=-2))
         return result
 
     targets = values('condition_coordinate_1_atom', 3, np.nan, float)
@@ -1156,6 +1158,20 @@ def _template_targets(atoms: AtomArray, block: CIFBlock) -> np.ndarray:
         if len(np.unique(groups[selected & (atoms.chain_id == chain)])) > 1:
             raise ValueError(f'Chain {chain} has multiple independent coordinate frames')
     return targets
+
+
+def _drop_waters(atoms: AtomArray) -> AtomArray:
+    """A structure given as input folds without its waters, as AF3's from_mmcif (include_water=False)."""
+    water = np.isin(atoms.res_name, residue_names.WATER_TYPES)
+    if not water.any():
+        return atoms
+    count = struc.get_residue_count(atoms[water])
+    logging.warning("dropped %d water%s, as AlphaFold 3 does", count, "" if count == 1 else "s")
+    registry = getattr(atoms, "_custom_ccd_registry", None)
+    atoms = atoms[~water]
+    if registry is not None:
+        atoms._custom_ccd_registry = registry
+    return atoms
 
 
 def annotated_cif_to_input(
@@ -1226,6 +1242,8 @@ def annotated_cif_to_input(
         if annotation in atoms.get_annotation_categories():
             atoms.del_annotation(annotation)
     atoms.set_annotation("condition_coordinate_1_atom", targets)
+    atoms = _drop_waters(atoms)
+    targets = atoms.condition_coordinate_1_atom
     selected = np.isfinite(targets).all(axis=1)
     if selected.any() and not spec.supports_templates:
         raise ValueError(f"{model} has no encoder for a coordinate template")
