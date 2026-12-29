@@ -562,50 +562,56 @@ class DiffusionHead(hk.Module):
             conditioning_only=True,
         )
         if not hk.running_init() and SAMPLER_OVERRIDE is None:
-          dtype = utils.compute_dtype(self.global_config, sampler=True)
-          atom_cond['token_pair_logits'] = diffusion_transformer.Transformer(
-              self.config.transformer, self.global_config
-          )(
-              act=None,
-              mask=None,
-              single_cond=None,
-              pair_cond=None if only_pair_cond is None else jnp.asarray(only_pair_cond, dtype=dtype),
-              extra_pair_bias=embeddings.get('structural_pair_attn_bias'),
-              precompute_only=True,
-          )
-          pair_act = atom_cond.get('pair_act')
-          atom_cond['enc_pair_logits'] = (
-              diffusion_transformer.CrossAttTransformer(
-                  self.config.atom_transformer,
-                  self.global_config,
-                  name='diffusion_atom_transformer_encoder',
-              )(
-                  queries_act=None,
-                  queries_mask=None,
-                  queries_to_keys=None,
-                  keys_mask=None,
-                  queries_single_cond=None,
-                  keys_single_cond=None,
-                  pair_cond=pair_act,
-                  precompute_only=True,
-              )
-          )
-          atom_cond['dec_pair_logits'] = (
-              diffusion_transformer.CrossAttTransformer(
-                  self.config.atom_transformer,
-                  self.global_config,
-                  name='diffusion_atom_transformer_decoder',
-              )(
-                  queries_act=None,
-                  queries_mask=None,
-                  queries_to_keys=None,
-                  keys_mask=None,
-                  queries_single_cond=None,
-                  keys_single_cond=None,
-                  pair_cond=pair_act,
-                  precompute_only=True,
-              )
-          )
+          # hk.experimental.layer_stack draws a key from the Haiku RNG sequence (maybe_next_rng_key)
+          # whenever one exists. These stacks use no randomness, but drawing from the outer sequence
+          # would shift every key model.py takes after them -- the diffusion noise and augmentation --
+          # so the same seed would sample a different structure than without the hoist. A private
+          # sequence keeps the outer one untouched.
+          with hk.with_rng(jax.random.PRNGKey(0)):
+            dtype = utils.compute_dtype(self.global_config, sampler=True)
+            atom_cond['token_pair_logits'] = diffusion_transformer.Transformer(
+                self.config.transformer, self.global_config
+            )(
+                act=None,
+                mask=None,
+                single_cond=None,
+                pair_cond=None if only_pair_cond is None else jnp.asarray(only_pair_cond, dtype=dtype),
+                extra_pair_bias=embeddings.get('structural_pair_attn_bias'),
+                precompute_only=True,
+            )
+            pair_act = atom_cond.get('pair_act')
+            atom_cond['enc_pair_logits'] = (
+                diffusion_transformer.CrossAttTransformer(
+                    self.config.atom_transformer,
+                    self.global_config,
+                    name='diffusion_atom_transformer_encoder',
+                )(
+                    queries_act=None,
+                    queries_mask=None,
+                    queries_to_keys=None,
+                    keys_mask=None,
+                    queries_single_cond=None,
+                    keys_single_cond=None,
+                    pair_cond=pair_act,
+                    precompute_only=True,
+                )
+            )
+            atom_cond['dec_pair_logits'] = (
+                diffusion_transformer.CrossAttTransformer(
+                    self.config.atom_transformer,
+                    self.global_config,
+                    name='diffusion_atom_transformer_decoder',
+                )(
+                    queries_act=None,
+                    queries_mask=None,
+                    queries_to_keys=None,
+                    keys_mask=None,
+                    queries_single_cond=None,
+                    keys_single_cond=None,
+                    pair_cond=pair_act,
+                    precompute_only=True,
+                )
+            )
         return only_pair_cond, atom_cond
 
       # Get conditioning. The pair half is noise- and sample-independent, so
