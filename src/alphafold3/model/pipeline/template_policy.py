@@ -234,6 +234,8 @@ def unknown_restype_templates(batch, fold_input):
     grp = asym_of.get(str(chain.id))
     if grp is None:
       continue                  # the cleaning dropped this chain
+    if int((asym == grp).sum()) <= 4:
+      continue                  # four tokens or fewer: no template (AF3 features.py; OF3 min_n_tokens_per_chain 5)
     for k, t in enumerate(chain.templates[:aatype.shape[0]]):
       struc = structure.from_mmcif(t.mmcif, fix_mse_residues=False, fix_arginines=False, include_bonds=False,
                                    include_water=False, include_other=True).filter_to_entity_type(protein=True)
@@ -304,8 +306,11 @@ def boltz_offset_map(query, template):
   aligner = Align.PairwiseAligner(scoring='blastp')
   aligner.mode = 'local'
   aligner.open_gap_score = aligner.extend_gap_score = -1000
+  alphabet = set(aligner.substitution_matrix.alphabet)
+  q_clean = ''.join(c if c in alphabet else 'X' for c in query.upper())
+  t_clean = ''.join(c if c in alphabet else 'X' for c in template.upper())
   mapping = {}
-  for hit in aligner.align(query, template):
+  for hit in aligner.align(q_clean, t_clean):
     i, j = hit.coordinates[:, 0]
     offset = int(j - i)
     for q in range(max(0, -offset), min(len(query), len(template) - offset)):

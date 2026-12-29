@@ -43,6 +43,7 @@ from .network import atom_cross_attention
 from .network import bioemu2 as bioemu2_network
 from .network import confidence_head
 from .network import diffusion_head
+from .network import ofold as ofold_network
 from .network import diffusion_transformer
 from .network import distogram_head
 from .network import evoformer as evoformer_network
@@ -680,6 +681,8 @@ class Model(hk.Module):
     )
     if self.global_config.model == 'bioemu2':
       self.bioemu2 = bioemu2_network.BioEmu2()
+    if self.global_config.model == 'ofold':
+      self.ofold = ofold_network.OFold()
 
   @hk.transparent
   def _sample_diffusion(
@@ -984,6 +987,105 @@ class Model(hk.Module):
       flat = jnp.stack(frames, 1).reshape((-1,) + mask.shape + (3,))
     return result(flat, s, z, s_inputs, extra)
 
+  def _ofold(self, batch, key, structure=True):
+    """OFold: its own trunk, denoiser and heads (network/ofold.py) on its own
+    features (pipeline/ofold_features.py, attached under `ofold/`), and OUR
+    sampler on its flat atom layout viewed as (atoms, 1 slot) -- OFold's
+    CoordinateEdmSampler is AF3's step (churn keyed on the next sigma, a random
+    rotation and translation before each step, AF3's constants) on the
+    'replace' schedule.
+
+    The MSA rows are resampled every pass as OFold's _sample_msa_indices does
+    (a depth uniform in 1..rows, a random permutation's prefix), from the fold's
+    key: the graph keeps every row and masks the ones not drawn, which the MSA
+    stack treats exactly as absent (network/ofold.msa_trunk).
+
+    Samples, confidences and the distogram come back in the AF3 token-atom
+    layout through `ofold/af3_index` and `ofold/af3_token`, so the output
+    writer is the shared one.
+    """
+    O = ofold_network
+    f = {k[len('ofold/'):]: v for k, v in batch.items() if k.startswith('ofold/')}
+    template = {k[len('template/'):]: f.pop(k) for k in list(f) if k.startswith('template/')}
+    if template:
+      f['template'] = template
+    for k in ('token_mask', 'atom_mask', 'reference_mask', 'frame_mask', 'atom_is_polymer'):
+      f[k] = jnp.asarray(f[k]).astype(bool)
+    af3_index = f.pop('af3_index')
+    af3_token = f.pop('af3_token')
+    tf = feat_batch.Batch.from_data_dict(
+        {k: v for k, v in batch.items() if not k.startswith('ofold/')}).token_features
+    p = self.ofold.params()
+    routing, q_idx, k_idx = O.routing_context(f)
+    emb, s_init, z_init, rel = O.trunk_init(p, f, routing, q_idx, k_idx)
+    num_rows = f['msa_tokens'].shape[0]
+    key_msa, key = jax.random.split(key)
+
+    def one_pass(c, sz):
+      k_depth, k_perm = jax.random.split(jax.random.fold_in(key_msa, c))
+      depth = jnp.minimum(jax.random.randint(k_depth, (), 1, num_rows + 1), 16384)
+      perm = jax.random.permutation(k_perm, num_rows)
+      rows = jnp.arange(num_rows) < depth
+      return O.trunk_pass(p, f, routing, emb, s_init, z_init, *sz, f['msa_tokens'][perm],
+                          f['msa_deletion_counts'][perm], rows)
+    sz = (jnp.zeros_like(s_init), jnp.zeros_like(z_init))
+    if hk.running_init():
+      s, z = one_pass(0, sz)
+    else:
+      s, z = hk.fori_loop(0, num_trunk_passes(self.config.num_recycles, 'ofold'), one_pass, sz)
+
+    idx = jnp.maximum(af3_index, 0)
+    valid = af3_index >= 0
+    tok = jnp.maximum(af3_token, 0)
+    tok_valid = af3_token >= 0
+    pair_valid = tok_valid[:, None] & tok_valid[None, :]
+    dist_logits = O.distogram(p, z)
+    contact = jnp.where(pair_valid, O.contact_probability(dist_logits)[tok[:, None], tok[None, :]], 0.0)
+    output = {'distogram': {'contact_probs': contact},
+              'ofold': {'single': s, 'pair': z, 'token_embedding': emb, 'distogram': dist_logits}}
+    if not structure:
+      return output
+
+    pd = O._sub(p, 'coordinate_denoiser')    # pylint: disable=protected-access
+    ctx = O.denoise_context(pd, f, emb, s, z, rel, routing, q_idx, k_idx)
+    mask = f['atom_mask'][:, None]
+
+    class _Info:      # all the sampler reads of a batch
+      class predicted_structure_info:   # noqa: N801
+        atom_mask = mask
+
+    def denoising_step(positions_noisy, noise_level, companion=None):
+      del companion
+      return O.denoise(pd, f, ctx, positions_noisy[:, 0], noise_level, routing, q_idx, k_idx)[:, None]
+    sample = diffusion_head.sample(denoising_step=denoising_step, batch=_Info, key=key,
+                                   config=self.config.heads.diffusion.eval,
+                                   global_config=self.global_config)
+    flat = sample['atom_positions'][:, :, 0]                  # (samples, A, 3)
+    positions = jnp.where(valid[..., None], flat[:, idx], 0.0)
+    samples = {'atom_positions': positions,
+               'mask': jnp.tile(valid[None], (positions.shape[0], 1, 1)).astype(jnp.float32),
+               'ofold_flat': flat}
+    if 'trajectory' in sample:
+      samples['trajectory'] = sample['trajectory']
+    output['diffusion_samples'] = samples
+
+    plddt, pae, pde, resolved = jax.lax.map(
+        lambda x: O.confidence(p, f, emb, s, z, x, routing), flat)
+    n_t, n_a = af3_index.shape
+    by_slot = lambda a: jnp.where(valid[None, :, :, None], a[:, idx], 0.0).reshape(
+        (a.shape[0], n_t * n_a, a.shape[-1]))
+    by_pair = lambda a: jnp.where(pair_valid[None, :, :, None], a[:, tok[:, None], tok[None, :]], 0.0)
+    conf = {'predicted_lddt_logits': by_slot(plddt),
+            'experimentally_resolved_logits': by_slot(resolved),
+            'predicted_aligned_error_logits': by_pair(pae),
+            'predicted_distance_error_logits': by_pair(pde)}
+    # OFold's bins are OpenDDE's: pLDDT 50 over [0, 100], PAE and PDE 64 over [0, 32]
+    output.update(_opendde_confidence(
+        conf, valid, seq_mask=tf.mask * tok_valid, asym_id=tf.asym_id,
+        num_plddt_bins=plddt.shape[-1], num_pae_bins=pae.shape[-1], num_pde_bins=pde.shape[-1],
+        return_logits=self.config.return_confidence_logits))
+    return output
+
   @hk.transparent
   def _structural_expand_refine(self, embeddings, residue_batch, struct_data,
                                 struct_mask):
@@ -1071,6 +1173,10 @@ class Model(hk.Module):
     if self.global_config.model == 'bioemu2':
       return self._bioemu2(batch, key, structure=structure, stage=stage,
                            recycle_carry=recycle_carry, diffusion_state=diffusion_state)
+    if self.global_config.model == 'ofold':
+      if stage != 'all':
+        raise NotImplementedError('ofold runs fused only, not staged')
+      return self._ofold(batch, key, structure=structure)
 
 
     # OpenDDE structural-token expansion: featurise_spec attaches the structural
@@ -1498,6 +1604,7 @@ class Model(hk.Module):
               seq_mask=diff_batch.token_features.mask,
               token_atoms_to_pseudo_beta=diff_batch.pseudo_beta_info.token_atoms_to_pseudo_beta,
               asym_id=diff_batch.token_features.asym_id,
+              output_asym_id=diff_batch.token_features.output_asym_id,
               # boltz-2 rebuilds z inside the confidence head from relative position,
               # bonds and restraints, so it needs the token features and the bond
               # matrix -- unused by every other model's head.
@@ -1567,7 +1674,6 @@ class Model(hk.Module):
       # (helixfold/common/confidence.py predicted_tm_score: w_i * w_j)
       fm = np.asarray(batch.frames.mask).astype(bool)  # pyrefly: ignore[missing-attribute]
       pae_single_mask = fm[:, None] & fm[None, :]
-    asym_ids = batch.token_features.asym_id[:num_tokens]  # pyrefly: ignore[missing-attribute]
     # Every per-chain output is the JOB's chains in job order. The model's
     # asym_id is not always that: a family may renumber it (RoseTTAFold3 ranks
     # atomworks' pn_unit ids as text and joins bonded ligand chains into one
@@ -1575,7 +1681,8 @@ class Model(hk.Module):
     # numbered by its position among the structure's chains -- for AF3, whose
     # asym IDs are 1 + that position, this is the asym_id itself.
     chain_asym_ids = _output_chain_asym_ids(batch, pred_structure)
-    chain_ids = [pred_structure.chains[a - 1] for a in chain_asym_ids[:num_tokens]]
+    output_asym_ids = chain_asym_ids[:num_tokens]
+    chain_ids = [pred_structure.chains[a - 1] for a in output_asym_ids]
     res_ids = batch.token_features.residue_index[:num_tokens]  # pyrefly: ignore[missing-attribute]
 
     # A model with no confidence head predicts a structure and nothing about
@@ -1594,20 +1701,44 @@ class Model(hk.Module):
           result, pred_structure, num_tokens, chain_ids, res_ids)
       return
 
+    rf3 = model_name == 'rosettafold3'
+    ef2 = model_name in model_config.ESMFOLD2_FAMILY
+    chai1 = model_name == 'chai1'
+    live_mask = np.asarray(batch.token_features.mask, dtype=bool)
+    global_pae_mask = (
+        live_mask[:, None] & live_mask[None, :] if (rf3 or ef2) else pae_single_mask
+    )
+    global_asym_ids = (
+        np.asarray(batch.token_features.asym_id)[:num_tokens] if rf3 else output_asym_ids
+    )
     ptm = _compute_ptm(
         result=result,
         num_tokens=num_tokens,
-        asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
-        pae_single_mask=pae_single_mask,
+        asym_id=global_asym_ids,
+        pae_single_mask=global_pae_mask,
         interface=False,
     )
     iptm = _compute_ptm(
         result=result,
         num_tokens=num_tokens,
-        asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
-        pae_single_mask=pae_single_mask,
+        asym_id=global_asym_ids,
+        pae_single_mask=global_pae_mask,
         interface=True,
     )
+    empty_global_interface = False
+    if rf3 or ef2 or chai1:
+      row_mask = (
+          live_mask[:num_tokens]
+          if (rf3 or ef2)
+          else np.asarray(batch.frames.mask[:num_tokens], dtype=bool)
+      )
+      row_ids = global_asym_ids[row_mask]
+      col_ids = global_asym_ids[live_mask[:num_tokens]] if (rf3 or ef2) else global_asym_ids
+      empty_global_interface = bool(
+          row_ids.size == 0
+          or col_ids.size == 0
+          or (row_ids.min() == row_ids.max() == col_ids.min() == col_ids.max())
+      )
     if hf3:
       # no interface pair with weight (a monomer, or only frameless partners): 0, not NaN
       iptm = np.nan_to_num(iptm, nan=0.0)
@@ -1621,22 +1752,21 @@ class Model(hk.Module):
       ptm, iptm = confidences.protenix_ptm_iptm(
           np.asarray(result['tmscore_adjusted_pae_global'])[:, :num_tokens, :num_tokens],
           np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
-          np.asarray(asym_ids))
-    if model_name == 'chai1' and 'tmscore_adjusted_pae_others' in result and len(np.unique(asym_ids)) > 1:
+          np.asarray(output_asym_ids))
+    if chai1 and 'tmscore_adjusted_pae_others' in result and not empty_global_interface:
       # chai-lab's ipTM (ranking/ptm.py interface_ptm): d0 from the tokens outside the anchor's chain; the chain-level
       # scores below keep AF3's definition
       iptm = confidences.chai_iptm(
           np.asarray(result['tmscore_adjusted_pae_others'])[:, :num_tokens, :num_tokens],
           np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
-          np.asarray(asym_ids))
+          np.asarray(output_asym_ids))
+    if (rf3 or ef2 or chai1) and empty_global_interface:
+      iptm = np.zeros_like(iptm)
     ptm_iptm_average = 0.8 * iptm + 0.2 * ptm
 
-    if len(np.unique(asym_ids[:num_tokens])) > 1:
-      # There is more than one chain, hence interface pTM (i.e. ipTM) defined,
-      # so use it.
+    if chai1 or len(np.unique(global_asym_ids)) > 1:
       ranking_confidence = ptm_iptm_average
     else:
-      # There is only one chain, hence ipTM=NaN, so use just pTM.
       ranking_confidence = ptm
 
     contact_probs = result['distogram']['contact_probs']
@@ -1708,9 +1838,14 @@ class Model(hk.Module):
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=min(len(pred_structures), 32)
     ) as executor:
-      # helixfold3 and the protenix family flag a clash the same way: polymer chain pairs only
-      has_clash = list(executor.map(
-          confidences.has_clash_helixfold3 if hf3 or px else confidences.has_clash, pred_structures))
+      # helixfold3, protenix, and chai-1 flag clashes over polymer chain pairs only
+      # (chai-1 uses inclusive >= 100 / >= 0.5 thresholds)
+      clash_fn = (
+          confidences.has_clash_chai1 if chai1 else
+          confidences.has_clash_helixfold3 if hf3 or px else
+          confidences.has_clash
+      )
+      has_clash = list(executor.map(clash_fn, pred_structures))
       fraction_disordered = list(
           executor.map(confidences.fraction_disordered, pred_structures)
       )
@@ -1727,11 +1862,11 @@ class Model(hk.Module):
       ranking_score = (
           # helixfold3's ranking_confidence (helixfold/model/utils.py)
           0.8 * iptm[idx] + 0.2 * ptm[idx] - 1.0 * has_clash[idx] if hf3 else
-          # the protenix family's: its disorder term is hard-coded 0
-          0.8 * iptm[idx] + 0.2 * ptm[idx] - 100.0 * has_clash[idx] if px else
+          # protenix family and chai-1: 0.8 * ipTM + 0.2 * pTM - 100 * has_clash (no disorder bonus)
+          0.8 * iptm[idx] + 0.2 * ptm[idx] - 100.0 * has_clash[idx] if (px or chai1) else
           confidences.get_ranking_score(
               ptm=ptm[idx],
-              iptm=iptm[idx],
+              iptm=np.nan if ((rf3 or ef2) and empty_global_interface) else iptm[idx],
               fraction_disordered_=fraction_disordered[idx],
               has_clash_=has_clash[idx],
           ))
@@ -1741,7 +1876,7 @@ class Model(hk.Module):
         pred_structure = confidences.mol1_rebuild_cterminal_oxygens(pred_structure)
       if model_name in ('opendde', 'opendde_v2'):
         pred_structure = confidences.opendde_repair_terminal_oxt(
-            pred_structure, *opendde_reference, asym_ids, res_ids)
+            pred_structure, *opendde_reference, output_asym_ids, res_ids)
       yield InferenceResult(
           predicted_structure=pred_structure,
           numerical_data={
