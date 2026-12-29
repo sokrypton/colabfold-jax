@@ -26,6 +26,7 @@ import itertools
 import json
 import logging
 import lzma
+import math
 import random
 import re
 import string
@@ -111,8 +112,11 @@ def _parse_constraint(raw, i):
   if 'maxDistance' not in body:
     raise ValueError(f'{where}: {kind} needs maxDistance (Angstrom)')
   d = body['maxDistance']
-  if isinstance(d, bool) or not isinstance(d, (int, float)) or not d > 0:
-    raise ValueError(f'{where}: maxDistance must be a positive number of Angstrom, got {d!r}')
+  if (isinstance(d, bool) or not isinstance(d, (int, float))
+      or not math.isfinite(d) or not 0 < float(d) <= 3.4028234663852886e38):
+    raise ValueError(
+        f'{where}: maxDistance must be a finite positive float32 number of Angstrom, got {d!r}'
+    )
   force = body.get('force', False)
   if not isinstance(force, bool):
     raise ValueError(f'{where}: force must be true or false, got {force!r}')
@@ -1121,6 +1125,34 @@ def _validate_user_ccd_keys(keys: Sequence[str], component_name: str) -> None:
     )
 
 
+ProteinContext: TypeAlias = tuple[tuple[str, ...], tuple[int, ...]]
+
+
+def parse_protein_context(chain: ProteinChain, value: object) -> ProteinContext:
+  """Require an ordered subsequence with exact retained CCD identities."""
+  error = f'Chain {chain.id}: invalid proteinContext'
+  if not isinstance(value, dict) or set(value) != {'residues', 'indices'}:
+    raise ValueError(error)
+  residues, indices = value['residues'], value['indices']
+  if (not isinstance(residues, list)
+      or any(not isinstance(code, str) or not re.fullmatch('[A-Z0-9]{1,5}', code)
+             for code in residues)):
+    raise ValueError(f'{error} CCD codes')
+  if (not isinstance(indices, list) or len(indices) != len(chain.sequence)
+      or any(type(i) is not int or not 0 <= i < len(residues) for i in indices)
+      or any(i >= j for i, j in zip(indices, indices[1:]))):
+    raise ValueError(f'{error} indices')
+  # Atomization gives linked products internal L:<n> aliases. Their query
+  # sequence still records the original canonical amino acid.
+  expected = [
+      residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, code)
+      if re.fullmatch(r'L:[0-9]+', code) else code
+      for code, letter in zip(chain.to_ccd_sequence(), chain._sequence, strict=True)]
+  if [residues[i] for i in indices] != expected:
+    raise ValueError(f'{error}: retained residue does not match the structure')
+  return tuple(residues), tuple(indices)
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Input:
   """AlphaFold input.
@@ -1175,6 +1207,9 @@ class Input:
   template_search_chains: tuple[str, ...] = ()
   constraints: Sequence[PocketConstraint | ContactConstraint] = ()
   crosslinks: Sequence[tuple[str, tuple[str, int], tuple[str, int]]] = ()
+  # Original CCD sequence and zero-based retained indices for an annotated crop.
+  # Chain IDs survive regrouping, while author labels need not be consecutive.
+  protein_context: Mapping[str, ProteinContext] = dataclasses.field(default_factory=dict, hash=False)
 
   def __post_init__(self):
     if not self.rng_seeds:
@@ -1243,9 +1278,19 @@ class Input:
       if tok[0] not in lengths:
         raise ValueError(f'{what}: no chain {tok[0]!r} in the input')
       n = lengths[tok[0]]
+      if isinstance(tok[1], bool) or not isinstance(tok[1], int) or tok[1] < 1:
+        raise ValueError(
+            f'{what}: residue {tok[1]} must be a positive integer for chain {tok[0]!r}'
+        )
       if n is not None and tok[1] > n:
         raise ValueError(f'{what}: residue {tok[1]} is beyond chain {tok[0]!r} ({n} residues)')
     for k, c in enumerate(self.constraints):
+      d = c.max_distance
+      if (isinstance(d, bool) or not isinstance(d, (int, float))
+          or not math.isfinite(d) or not 0 < float(d) <= 3.4028234663852886e38):
+        raise ValueError(
+            f'constraints[{k}]: maxDistance must be a finite positive float32 number of Angstrom, got {d!r}'
+        )
       if isinstance(c, PocketConstraint):
         _check((c.binder, 1), f'constraints[{k}] binder')
         for t in c.contacts:
@@ -1469,12 +1514,19 @@ class Input:
       flat_seq_ids.extend(seq_ids)
 
     chains = []
+    contexts = {}
     for seq_ids, sequence in zip(sequence_ids, sequences, strict=True):
       if len(sequence) != 1:
         raise ValueError(f'Chain {seq_ids} has more than 1 sequence.')
+      has_context = 'protein' in sequence and 'proteinContext' in sequence['protein']
+      if has_context:
+        context = sequence['protein'].pop('proteinContext')
       for seq_id in seq_ids:
         if 'protein' in sequence:
-          chains.append(ProteinChain.from_dict(sequence, json_path, seq_id))
+          chain = ProteinChain.from_dict(sequence, json_path, seq_id)
+          if has_context:
+            contexts[seq_id] = parse_protein_context(chain, context)
+          chains.append(chain)
         elif 'rna' in sequence:
           chains.append(RnaChain.from_dict(sequence, json_path, seq_id))
         elif 'dna' in sequence:
@@ -1552,6 +1604,7 @@ class Input:
         user_ccd=user_ccd,
         bonded_atom_types=raw_json.get('bondedAtomTypes'),
         bonded_atom_orders=raw_json.get('bondedAtomOrders'),
+        protein_context=contexts,
         constraints=tuple(_parse_constraint(c, i) for i, c in enumerate(raw_json.get('constraints') or [])),
         crosslinks=tuple(crosslinks_lib.flat(raw_json.get('crosslinks') or [])),
     )
@@ -1833,11 +1886,15 @@ class Input:
     # round-trip (chain order determines token order and mmCIF ID assignment).
     sequences = []
     for _, group in itertools.groupby(
-        self.chains, key=lambda c: c.hash_without_id()
+        self.chains, key=lambda c: (c.hash_without_id(), self.protein_context.get(c.id))
     ):
       chains = list(group)
       seq_id = [c.id for c in chains] if len(chains) > 1 else chains[0].id
-      sequences.append(chains[0].to_dict(seq_id=seq_id))
+      entry = chains[0].to_dict(seq_id=seq_id)
+      if chains[0].id in self.protein_context:
+        residues, indices = self.protein_context[chains[0].id]
+        entry['protein']['proteinContext'] = dict(residues=residues, indices=indices)
+      sequences.append(entry)
 
     def json_atom(atom: BondAtomId) -> BondAtomId:
       chain_id, res_id, atom_name = atom

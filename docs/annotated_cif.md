@@ -179,6 +179,29 @@ normalized coordinate annotations and chemistry. It retains search requests
 that have not yet run. Its controls no longer depend on the source MSA or
 external template files.
 
+## Protein crops
+
+For each cropped protein chain, supply the original CCD residue names and the
+zero-based source index of every retained residue in structural order. For
+example, a chain containing only ALA and GLY can carry these controls.
+
+```json
+{"chains": {"A": {"proteinContext": {
+  "residues": ["LYS", "ALA", "SEP", "GLY", "SER"], "indices": [1, 3]
+}}}}
+```
+
+All ESMFold2 variants run ESM-C on the original chain. Chai-1 does the same
+with ESM2. Each tower uses its own modified-residue alphabet. The model then
+gathers the retained rows before projection. Atom sites, templates and MSAs
+still describe the cropped query. Other model families keep their existing
+feature paths. Without `proteinContext` the tower embeds the visible chain,
+since gaps in author numbering cannot specify missing residues.
+
+The indices must increase strictly, remain in bounds and match the retained
+CCD identities exactly. The prepared CIF preserves this mapping.
+`proteinContext` is also a ColabFold extension on the JSON `protein` object.
+
 ## Sequence-only requests
 
 Use `write_fold_input_cif(fold_input, path)` for an ordinary JSON `Input` without
@@ -222,7 +245,7 @@ has_confidence=...)` provides the same aggregation for native engine outputs.
 ## Runtime compatibility and model policies
 
 - **RDKit**: The `annotated-cif` extra inherits the runtime's RDKit `2026.3.3` requirement. Stereo validation rejects custom references that the installed production CCD reader cannot represent (valid square-planar metals are never assigned tetrahedral R/S).
-- **Recycle defaults**: The `run_alphafold.py` CLI keeps upstream defaults (10 for AF3-family, 3 for AF2; `--num_recycles` overrides). `make_model_runner(..., num_recycles=None)` uses each model's registry default (e.g. Boltz2/OpenFold3: 3, Chai1: 2, ESMFold2/Mol1: 19).
+- **Recycle defaults**: The `run_alphafold.py` CLI keeps upstream defaults (10 for AF3-family, 3 for AF2; `--num_recycles` overrides). `make_model_runner(..., num_recycles=None)` uses each model's registry default (e.g. Boltz2/OpenFold3: 3, Chai1: 2, ESMFold2 6B: 20, ESMFold2 lm600m/lm300m: 3, Mol1: 19).
 - **Ordinary JSON vs annotated CIF**: Ordinary JSON preserves upstream tokenization/bond policies (MSE is not unconditionally atomized, AF3 excludes polymer–polymer bonds, unsupported MSAs warn). Annotated CIFs reject unsupported MSAs; both reject unsupported templates (including BioEmu2) and invalid template index mappings. `fix_standalone_glycans` (disabled by default) applies to both when enabled.
 - **RF3 / OpenFold3 / OpenBind chemistry**: RF3's annotated topology retains declared coordination for atomization, PN-unit grouping, and token adjacency (matching its supplied-AtomArray path), while leaving-atom checks still use covalent bonds only. OpenFold3/OpenBind and Protenix exclude coordination before bond-dependent atomization/free-residue rules. OpenFold3/OpenBind atomize canonical nucleotides with nonbackbone covalent links (refusing unsupported nonbackbone nucleic links between unatomized residues). Wholly unknown RNA/DNA chains (`N`/`DN` only) are refused.
 - **Typed bonds and metadata**: `Input.from_mmcif` preserves authored residue numbering and rejects duplicates; `to_json()` converts bond endpoints to 1-based sequence positions and emits ColabFold extensions `bondedAtomTypes` and `bondedAtomOrders`. Output identities and link/reference publication are validated before inference and again on output. Synthetic coordinate targets use a fixed `1970-01-01` sentinel solely to satisfy the shared template reader.
