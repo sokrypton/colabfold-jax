@@ -1,12 +1,17 @@
 """Regression tests for nucleic query-letter MSA and per-chain profile scoping."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from alphafold3.common import folding_input
+from alphafold3.constants import decoded_ccd
 from alphafold3.constants import residue_names
+from alphafold3.data import featurisation
+from alphafold3.model import model_registry
 from alphafold3.model.pipeline import chiral_features
 from alphafold3.model.pipeline import model_features
 
@@ -113,11 +118,37 @@ def test_nucleic_homolog_not_overwritten_when_query_letter_changes():
   np.testing.assert_allclose(out['profile'][2, c_rna], 0.5)
 
 
-def test_fold_input_has_msa_helper():
-  _, fi_no, _ = _make_batch(protein_msa_rows=0)
-  _, fi_yes, _ = _make_batch(protein_msa_rows=3)
-  assert not model_features._fold_input_has_msa(fi_no)
-  assert model_features._fold_input_has_msa(fi_yes)
+@pytest.mark.parametrize('model,has_msa,want', [
+    ('opendde', False, 'C'),     # stock --use_msa false: make_dummy_feature reads restype (OMC's CCD parent C)
+    ('opendde', True, 'G'),      # stock --use_msa true: InferenceMSAFeaturizer writes the typed letter
+    ('protenix2', False, 'G'),   # protenix always runs InferenceMSAFeaturizer
+])
+def test_modified_base_query_letter_through_apply(model, has_msa, want):
+  job = {
+      'name': 'omc', 'dialect': 'alphafold3', 'version': 3, 'modelSeeds': [1],
+      'sequences': [
+          {'protein': {'id': 'A', 'sequence': 'MKTAYIAKQR', 'unpairedMsa': '>q\nMKTAYIAKQR\n', 'pairedMsa': '',
+                       'templates': []}},
+          {'rna': {'id': 'B', 'sequence': 'GGAGCA', 'unpairedMsa': '',
+                   'modifications': [{'modificationType': 'OMC', 'basePosition': 4}]}},
+      ],
+  }
+  fi = folding_input.Input.from_json(json.dumps(job))
+  spec = model_registry.get(model)
+  fi = model_features.prepare_input(fi, spec)
+
+  def raw():
+    return featurisation.featurise_input(fold_input=fi, buckets=None, ccd=decoded_ccd.get_ccd(),
+                                         **model_registry.featurise_kwargs(spec))
+
+  (batch,) = raw()
+  out = model_features.apply(batch, spec, fold_input=fi, has_msa=has_msa, seed=1, refeaturise=raw)
+  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  layout = out['token_atoms_layout']
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  toks = [t for t in range(len(np.asarray(out['seq_mask']))) if str(layout.res_name[t, 0]) == 'OMC']
+  assert toks
+  assert {vocab[int(out['msa'][0, t])] for t in toks} == {want}
 
 
 def test_apply_query_letter_preserves_exact_float32_profile_row_sum():
