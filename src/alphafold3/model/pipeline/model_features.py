@@ -1264,7 +1264,10 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
                       + [(None, r) for r in unpaired]):
       line = line.strip()
       flat = line.replace('-', '').upper()
-      if not flat or flat in seen:
+      # compute_msa drops a paired row that is all gaps (`keys = [idx for idx, s in enumerate(paired) if s != "-" *
+      # len(s)]`, boltz main.py and intellifold data_tools.py), keeping the other rows' keys; parse_csv itself keeps
+      # the first all-gap row it meets, so an unpaired one stays
+      if not line or flat in seen or (key not in (None, 0) and line == '-' * len(line)):
         continue
       seen.add(flat)
       rows.append((key, line))

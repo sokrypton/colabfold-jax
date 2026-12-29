@@ -82,3 +82,25 @@ def test_boltz_msa_drops_all_gap_paired_rows(model):
   if model == 'intellifold2':
     profile = np.asarray(out['profile'])[:n_tok]
     np.testing.assert_allclose(profile[:, gap], 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize('model', ['boltz2', 'intellifold2'])
+def test_boltz_msa_keeps_an_all_gap_unpaired_row(model):
+  """parse_csv keeps the first all-gap row it meets (its `visited` set starts empty); only compute_msa's PAIRED rows
+  are filtered for being all gaps."""
+  def depth(unpaired):
+    job = {
+        'name': 'boltz_msa_unpaired_gap', 'dialect': 'alphafold3', 'version': 3, 'modelSeeds': [1],
+        'sequences': [{'protein': {'id': 'A', 'sequence': 'MKTISVGD', 'modifications': [], 'pairedMsa': '',
+                                   'unpairedMsa': unpaired, 'templates': []}}],
+    }
+    fi = model_features.prepare_input(folding_input.Input.from_json(json.dumps(job)), model_registry.get(model))
+    spec = model_registry.get(model)
+    raw = lambda: featurisation.featurise_input(fold_input=fi, buckets=None, ccd=decoded_ccd.get_ccd(),
+                                                **model_registry.featurise_kwargs(spec))
+    (batch,) = raw()
+    out = model_features.apply(batch, spec, fold_input=fi, has_msa=True, seed=1, refeaturise=raw)
+    return int(np.asarray(out['num_alignments']))
+
+  plain = depth('>q\nMKTISVGD\n>u1\nLKTISVGD\n')
+  assert depth('>q\nMKTISVGD\n>u1\nLKTISVGD\n>g\n--------\n>g2\n--------\n') == plain + 1
