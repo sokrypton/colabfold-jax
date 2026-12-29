@@ -526,7 +526,9 @@ class Boltz2TemplateEmbedding(hk.Module):
       res_type_i(33) + res_type_j(33) one-hots.
     * frame = Boltz compute_frame(N,CA,C): e1=(C-CA)^, e2=orth(N-CA)^, e3=e1xe2, t=CA.
       unit_vector[i,j] = R_j^T @ (ca_i - t_j) (exact matmul).
-    * res_type token = aatype + 2 (AF3->Boltz vocab), token 0 where not covered.
+    * res_type token = aatype + 2 (AF3->Boltz vocab) wherever the template maps the residue, resolved or not
+      (stock compute_template_features sets res_type for every mapped token); token 0 (pad) where unmapped, which
+      the boltz2 featuriser pads with GAP (template_padding_restype=21).
     * forward: v = z_proj(z_norm(z)) + a_proj(a_tij); v = v + pairformer(v) x2;
       v = v_norm(v); aggregate over templates (mean of present); u = u_proj(relu(u)).
   N/CA/C come from RESTYPE_RIGIDGROUP_DENSE_ATOM_IDX group 0, whose atom order is

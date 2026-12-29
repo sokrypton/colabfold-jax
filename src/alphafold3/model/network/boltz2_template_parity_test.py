@@ -1,4 +1,4 @@
-"""Regression tests for Boltz-2 template frame fallback, GAP padding, and query sanitization."""
+"""Regression tests for Boltz-2 template frame fallback, GAP padding, query sanitization and cyclic ligands."""
 from __future__ import annotations
 
 import haiku as hk
@@ -79,7 +79,10 @@ def test_cyclic_period_true_leaves_ligands_non_cyclic():
   np.testing.assert_array_equal(out['cyclic_period'][4:], [0, 0, 0])
 
 
-def test_boltz2_infers_cyclic_period_from_terminal_bond():
+def test_boltz2_terminal_bond_is_a_bond_not_a_cyclic_chain():
+  # Stock Boltz-2 sets cyclic_period only from an entity's `cyclic: true`
+  # (boltz/data/parse/schema.py); a declared first-to-last bond is a token bond
+  # and nothing more. Cyclic folds here go through the `cyclic` option.
   import json
   from alphafold3.common import folding_input
   from alphafold3.constants import decoded_ccd
@@ -87,7 +90,7 @@ def test_boltz2_infers_cyclic_period_from_terminal_bond():
   from alphafold3.model.pipeline import model_features
 
   job = {
-      'name': 'cyclic_terminal_bond',
+      'name': 'terminal_bond',
       'dialect': 'alphafold3',
       'version': 4,
       'modelSeeds': [1],
@@ -107,5 +110,4 @@ def test_boltz2_infers_cyclic_period_from_terminal_bond():
 
   (batch,) = raw()
   out = model_features.apply(batch, spec, fold_input=fi, has_msa=False, seed=1, refeaturise=raw)
-  assert 'cyclic_period' in out
-  np.testing.assert_array_equal(out['cyclic_period'][:5], [5, 5, 5, 5, 5])
+  assert not np.any(np.asarray(out.get('cyclic_period', 0)))
