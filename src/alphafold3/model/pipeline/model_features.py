@@ -1150,17 +1150,20 @@ def _a3m_row_parser(rna=False):
   return parse
 
 
-def _set_msa(batch, msa, dele, real, gap):
+def _set_msa(batch, msa, dele, real, gap, *, clip_deletions=True):
   """Writes a rebuilt MSA, every row live on the real tokens, over the batch's, padded with masked gap rows to the depth
   the batch had; returns that padding for the caller's other per-row features."""
   n_row = msa.shape[0]
   rows = max(n_row, np.asarray(batch['msa']).shape[0])
   pad = lambda x, v: np.concatenate([x, np.full((rows - n_row,) + x.shape[1:], v, x.dtype)]) if rows > n_row else x
-  dt = np.asarray(batch['deletion_matrix']).dtype
-  lim = np.iinfo(dt).max if np.issubdtype(dt, np.integer) else np.inf
   batch['msa'] = pad(msa, gap).astype(np.asarray(batch['msa']).dtype)
   batch['msa_mask'] = pad(np.broadcast_to(real, msa.shape), False).astype(np.asarray(batch['msa_mask']).dtype)
-  batch['deletion_matrix'] = pad(np.minimum(dele, lim), 0).astype(dt)     # int8 as AF3's safe_cast_int8
+  if clip_deletions:
+    dt = np.asarray(batch['deletion_matrix']).dtype
+    lim = np.iinfo(dt).max if np.issubdtype(dt, np.integer) else np.inf
+    batch['deletion_matrix'] = pad(np.minimum(dele, lim), 0).astype(dt)     # int8 as AF3's safe_cast_int8
+  else:
+    batch['deletion_matrix'] = pad(dele, 0).astype(np.int32)
   if 'num_alignments' in batch:
     batch['num_alignments'] = np.asarray(n_row, np.asarray(batch['num_alignments']).dtype)
   return pad
@@ -1261,7 +1264,10 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
                       + [(None, r) for r in unpaired]):
       line = line.strip()
       flat = line.replace('-', '').upper()
-      if not line or flat in seen:
+      # compute_msa drops a paired row that is all gaps (`keys = [idx for idx, s in enumerate(paired) if s != "-" *
+      # len(s)]`, boltz main.py and intellifold data_tools.py), keeping the other rows' keys; parse_csv itself keeps
+      # the first all-gap row it meets, so an unpaired one stays
+      if not line or flat in seen or (key not in (None, 0) and line == '-' * len(line)):
         continue
       seen.add(flat)
       rows.append((key, line))
@@ -1329,7 +1335,7 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
       sub = np.minimum(msa[:depth][:, sel], n_cls - 1)
       profile[sel] = (np.arange(n_cls) == sub[..., None]).mean(0)
       del_mean[sel] = dele[:depth][:, sel].mean(0)
-    pad = _set_msa(batch, msa, dele, real, gap)
+    pad = _set_msa(batch, msa, dele, real, gap, clip_deletions=False)
     batch['msa_paired'] = pad(flag, 0)
     batch['profile'] = profile.astype(np.asarray(batch['profile']).dtype)
     batch['deletion_mean'] = del_mean.astype(np.asarray(batch['deletion_mean']).dtype)
@@ -3057,7 +3063,12 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _free_standard_residue_bonds(batch, fold_input)
   if knobs.get('query_letter_msa'):
     from alphafold3.model.pipeline import chiral_features
-    chiral_features.apply_query_letter_on_atomized(batch, fold_input)
+    mode = knobs['query_letter_msa']
+    # 'all_if_msa' (opendde): stock runs InferenceMSAFeaturizer, which writes the typed letter on nucleic query rows,
+    # only under --use_msa true; without it make_dummy_feature reads restype. An alignment on ANY chain implies
+    # --use_msa true (--use_rna_msa requires it), so this is the input's has_msa, RNA alignments included.
+    nucleic = mode == 'all' or (mode == 'all_if_msa' and has_msa)
+    chiral_features.apply_query_letter_on_atomized(batch, fold_input, nucleic=nucleic)
   if knobs.get('ccd_restype'):
     from alphafold3.model import model_config
     _ccd_restype(batch, fold_input, dna_unknown=spec.family in model_config.PROTENIX_DN_CLASS)
@@ -3343,6 +3354,9 @@ def _of3_paired_query_row(batch, fold_input):
   paired = [grp for c in fold_input.chains if _has_alignment(getattr(c, 'paired_msa', None))
             and (grp := asym_of.get(str(c.id))) is not None]
   unpaired_tok = ~np.isin(asym, paired)
+  # The table keeps its depth, so the last row goes: OpenFold3 caps its whole MSA at max_rows (16384) rows, query
+  # and paired block included, truncating the main block to fit (sample_processing/msa.py create_main), and AF3's
+  # table is that same 16384 deep -- a full table loses its last main row on both sides.
   for k in ('msa', 'msa_mask', 'deletion_matrix'):
     if k not in batch:
       continue
@@ -3694,7 +3708,12 @@ def cyclic_period(batch, chains=True, fold_input=None):
     period[selected] = len(np.unique(residue_index[selected]))
 
   if chains is True:
-    for a in np.unique(asym_id[asym_id > 0]):
+    is_ligand = (np.asarray(batch['is_ligand']).astype(bool)
+                 if 'is_ligand' in batch else np.zeros(asym_id.shape, bool))
+    is_water = (np.asarray(batch['is_water']).astype(bool)
+                if 'is_water' in batch else np.zeros(asym_id.shape, bool))
+    polymer = (asym_id > 0) & ~is_ligand & ~is_water
+    for a in np.unique(asym_id[polymer]):
       wrap_at_own_length(a)
   elif isinstance(chains, dict):
     for key, value in chains.items():
@@ -3934,6 +3953,9 @@ def _ligand_bonded_units(batch, fold_input):
   for e in sorted(set(tok_entity[real])):
     for k, u in enumerate(sorted(set(tok_iid[real & (tok_entity == e)])), start=1):
       sym_rank[(e, u)] = k
+  # Preserve original job-chain asym_id for TM d0 normalization and interface
+  # selection while network features keep RF3's merged pn_unit asym_id.
+  batch.setdefault('output_asym_id', np.array(batch['asym_id'], copy=True))
   asym, entity, sym = (np.array(batch[k], copy=True) for k in ('asym_id', 'entity_id', 'sym_id'))
   for t in np.flatnonzero(real):
     asym[t] = asym_rank[tok_iid[t]]
@@ -3964,13 +3986,25 @@ def _drop_metal_token_bonds(batch, fold_input):
   metal = lambda end: end[0] in ligands and _ligand_atom_element(fold_input, ccd, end) not in _OF3_NONMETALS
   ref_mask = np.asarray(batch['ref_mask']).astype(bool)
   token_of = {}
+  res_tokens = {}
   for t, s in zip(*np.nonzero(ref_mask)):
-    token_of.setdefault((str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])), int(t))
+    cid, rid, aname = str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])
+    token_of.setdefault((cid, rid, aname), int(t))
+    res_tokens.setdefault((cid, rid), set()).add(int(t))
   drop = set()
   for a, b in pairs_in:
     a, b = (str(a[0]), int(a[1]), str(a[2])), (str(b[0]), int(b[1]), str(b[2]))
-    if (metal(a) or metal(b)) and a in token_of and b in token_of:
-      drop |= {(token_of[a], token_of[b]), (token_of[b], token_of[a])}
+    ma, mb = metal(a), metal(b)
+    if not (ma or mb):
+      continue
+    # AF3's polymer-ligand bond gather may map an atomised polymer residue's bond
+    # onto its representative/CA token rather than the specific sidechain atom token,
+    # so drop every bond between the metal token and any token of the partner residue.
+    ta_set = {token_of[a]} if (ma and a in token_of) else res_tokens.get((a[0], a[1]), set())
+    tb_set = {token_of[b]} if (mb and b in token_of) else res_tokens.get((b[0], b[1]), set())
+    for ta in ta_set:
+      for tb in tb_set:
+        drop |= {(ta, tb), (tb, ta)}
   if not drop:
     return batch
   for key in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
@@ -4431,6 +4465,10 @@ def _chai1_constraints(batch, fold_input):
     chain, res = spec
     if chain not in seq:
       raise ValueError(f'{where} {list(spec)}: chai1 restrains protein residues only (a ligand only as a binder)')
+    if isinstance(res, bool) or not isinstance(res, (int, np.integer)) or res < 1 or res > len(seq[chain]):
+      raise ValueError(
+          f'{where} {list(spec)}: residue {res} out of range 1..{len(seq[chain])} for chain {chain!r}'
+      )
     if seq[chain][res - 1] not in residue_names.PROTEIN_TYPES_ONE_LETTER + ('X',):
       raise ValueError(f'{where} {list(spec)}: chai1 restrains standard residues only')
     hit = [t for t, (c, r, _) in enumerate(tokens) if c == chain and r == res]

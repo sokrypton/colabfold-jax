@@ -593,13 +593,13 @@ ESMFOLD2_VARIANTS = {
     # bit-identical to biohub's step1500k. These were the only members of
     # NO_CONFIDENCE_HEAD, which is why that tuple is now empty.
     'esmfold2_lm600m': dict(
-        hub='ESMFold2-600', trunk=24, msa=0,
+        org='Synthyra', hub='ESMFold2-600', trunk=24, msa=0,
         coda=0, lm_enc=0, msa_w=0, bins=128, conf_bins=128, esmc='esmc_600m'),
     # Identical to the row above in every field but the tower: the two configs
     # differ only in esmc_id, lm_d_model (960 vs 1152) and lm_num_layers (30 vs
     # 36), all of which live in the LM, not the folding trunk.
     'esmfold2_lm300m': dict(
-        hub='ESMFold2-300', trunk=24, msa=0,
+        org='Synthyra', hub='ESMFold2-300', trunk=24, msa=0,
         coda=0, lm_enc=0, msa_w=0, bins=128, conf_bins=128, esmc='esmc_300m'),
 }
 
@@ -776,7 +776,8 @@ _FEATURISE = {
     # already use.
     # declared_polymer_bonds: boltz's `bond` constraint between two tokens is a token bond, polymer-polymer included
     # constraints: pocket/contact conditioning from the input's `constraints` (model_features._boltz2_constraints)
-    'boltz2': dict(modified_as_one_token=True, padded_keys=True, declared_polymer_bonds=True, constraints='boltz2',
+    'boltz2': dict(modified_as_one_token=True, padded_keys=True, declared_polymer_bonds=True,
+                   constraints='boltz2', template_padding_restype=21,
                    templates=TEMPLATE_POLICIES['boltz2'],
                    **({} if os.environ.get('AF3_NO_BOLTZ2_DROP_OXT')
                       else dict(drop_atoms=('OXT', 'OP3', 'O3P'))),
@@ -844,7 +845,8 @@ _FEATURISE = {
                     # and deduplicates a protein chain's unpaired MSA, which AF3 keeps as supplied
                     dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
                     # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
-                    pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa=True,
+                    # (nucleic too when OpenDDE runs --use_msa true; offline single-seq runs make_dummy_feature)
+                    pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa='all_if_msa',
                     # after the centring its featuriser moves each reference conformer by U(-1, 1) per axis
                     translate_conformers=True,
                     # ccd_restype: a non-standard residue reads its CCD one-letter code (add_cano_seq_resname)
@@ -879,8 +881,9 @@ _FEATURISE = {
                templates=TEMPLATE_POLICIES[m],
                native_nonprotein_msa=not os.environ.get('AF3_NO_PX_NONPROTEIN_MSA'),
                dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
-               # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
-               pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa=True,
+               # protenix configs_inference msa_pair_as_unpair True; InferenceMSAFeaturizer writes the raw
+               # JSON sequence letter on protein, RNA and DNA query rows (e.g. G->OMC reads G in msa/profile)
+               pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa='all',
                translate_conformers=True,
                # ccd_restype: a non-standard residue reads its CCD one-letter code (add_cano_seq_resname)
                ccd_restype=not os.environ.get('AF3_NO_PX_CCD_RESTYPE'),
@@ -1136,8 +1139,8 @@ for _m in ('openfold3', 'openbind0'):
   if not os.environ.get('AF3_NO_OF3_ATOMIZED_RESTYPE'):
     _FEATURISE.setdefault(_m, {}).update(atomized_unknown_restype='aatype', query_letter_msa=True)
   # ...but a CCD ligand that IS a standard residue (a free GLU, TRP, AMP 'A', DA) reads its own type, since of3 types
-  # every token by its residue name (model_features._ligand_residue_restype)
-  _FEATURISE.setdefault(_m, {})['ligand_residue_restype'] = True
+  # every token by its residue name (model_features._ligand_residue_restype) and keeps its CCD intra-residue bonds
+  _FEATURISE.setdefault(_m, {}).update(ligand_residue_restype=True, free_residue_bonds=True)
   # of3's tokeniser atomises a canonical residue bonded to a glycan, ligand or crosslinker (not to a metal), and keeps
   # it in its own chain (model_features._ligand_bonded_residues 'of3')
   _FEATURISE.setdefault(_m, {})['atomize_ligand_bonded'] = 'of3'
@@ -1611,8 +1614,9 @@ MODEL_SPECS = {
     # redistributing these weights, which understated what the cards say.
     **{m: ModelSpec(m, trained_fourier=True,
                     weights_licence='the MIT License',
-                    weights_source='https://huggingface.co/biohub/%s' % hub)
-       for m, hub in ESMFOLD2_HUB_IDS.items()},
+                    weights_source='https://huggingface.co/%s/%s' % (
+                        v.get('org', 'biohub'), v['hub']))
+       for m, v in ESMFOLD2_VARIANTS.items()},
 }
 
 # Historical / abbreviated spellings, kept working.
